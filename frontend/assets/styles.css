@@ -136,6 +136,7 @@ html, body {
 
 .search-section {
   flex: 1;
+  min-width: 160px;
   max-width: 440px;
   margin: 0 16px;
 }
@@ -238,6 +239,35 @@ html, body {
   background: #7DD3FC;
 }
 
+.auto-sweep-badge {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.auto-sweep-badge.active strong {
+  color: var(--accent-emerald);
+}
+
+.actions-section .action-btn,
+.actions-section .escalation-badge,
+.view-toggle-btn,
+.preset-btn {
+  white-space: nowrap;
+}
+
+#case-select {
+  max-width: 180px;
+}
+
+@media (max-width: 1700px) {
+  .region-presets {
+    display: none;
+  }
+}
+
 /* ZONE 1: EARTH CANVAS (FULL SCREEN) */
 #map-viewport {
   position: absolute;
@@ -257,7 +287,7 @@ html, body {
   left: 0;
 }
 
-#globe-3d.hidden, #map-2d.hidden {
+.hidden {
   display: none !important;
 }
 

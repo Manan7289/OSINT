@@ -115,9 +115,9 @@ class GlobeMapEngine {
     try {
       this.globe3D = Globe()
         (globeEl)
-        .globeImageUrl('//unpkg.com/three-globe/example/img/earth-night.jpg')
-        .bumpImageUrl('//unpkg.com/three-globe/example/img/earth-topology.png')
-        .backgroundImageUrl('//unpkg.com/three-globe/example/img/night-sky.png')
+        .globeImageUrl('https://unpkg.com/three-globe@2.45.7/example/img/earth-night.jpg')
+        .bumpImageUrl('https://unpkg.com/three-globe@2.45.7/example/img/earth-topology.png')
+        .backgroundImageUrl('https://unpkg.com/three-globe@2.45.7/example/img/night-sky.png')
         .pointOfView({ lat: this.currentCenter[0], lng: this.currentCenter[1], altitude: 2.2 });
     } catch (e) {
       console.warn("Globe.gl 3D initialization fallback to 2D:", e);
@@ -188,6 +188,7 @@ class GlobeMapEngine {
   }
 
   async fetchLayers(sinceIso = null) {
+    if (this.isReplaying()) return;  // keep the replayed picture on screen
     try {
       const url = sinceIso 
         ? `/api/v1/geospatial/layers?since=${encodeURIComponent(sinceIso)}`
@@ -195,12 +196,17 @@ class GlobeMapEngine {
       const res = await fetch(url);
       if (!res.ok) throw new Error("Failed to fetch layers");
       const data = await res.json();
+      if (this.isReplaying()) return;
       this.layersData = data;
       this.renderLayers();
       this.updateLayerCounters();
     } catch (err) {
       console.error("Error fetching geospatial layers:", err);
     }
+  }
+
+  isReplaying() {
+    return Boolean(window.timeline4D && window.timeline4D.isHistorical);
   }
 
   renderLayers() {
@@ -232,8 +238,8 @@ class GlobeMapEngine {
       if (this.filterMode === 'AIR' && layerType !== 'AIRCRAFT') return;
       if (this.filterMode === 'SEA' && layerType !== 'VESSEL') return;
 
-      // Sliders check: max altitude and min speed
-      if (props.altitude_m != null && (props.altitude_m * 3.28084) > this.maxAltitudeFilter) return;
+      // The top of the altitude slider means "any", and satellites are always above it
+      if (layerType === 'AIRCRAFT' && this.maxAltitudeFilter < 60000 && props.altitude_m != null && (props.altitude_m * 3.28084) > this.maxAltitudeFilter) return;
       if (props.speed_kts != null && props.speed_kts < this.minSpeedFilter) return;
 
       if (geom.type === 'Point') {
@@ -253,7 +259,7 @@ class GlobeMapEngine {
           fillOpacity: 0.22,
           weight: 2,
           dashArray: '4, 4'
-        }).bindPopup(`<b>${props.display_label}</b><br>NACp: ${props.avg_nacp} | Affected: ${props.aircraft_count}`);
+        }).bindPopup(`<b>${esc(props.display_label)}</b><br>Mean NACp: ${esc(props.avg_nacp)} | Affected: ${props.aircraft_count}`);
         this.markerGroups.GPS_JAMMING.addLayer(poly);
       }
     });
@@ -274,7 +280,7 @@ class GlobeMapEngine {
 
     if (isSanctioned) {
       markerClass += ' marker-sanctioned';
-      iconHtml = `<div class="marker-pulse-crimson" title="OFAC SANCTIONED: ${props.display_label || props.callsign_or_name}"><span class="marker-icon">⛔</span></div>`;
+      iconHtml = `<div class="marker-pulse-crimson" title="Sanctions match: ${esc(props.display_label || props.callsign_or_name)}"><span class="marker-icon">⛔</span></div>`;
     } else if (layerType === 'AIRCRAFT') {
       const color = isMilitary ? '#F59E0B' : '#38BDF8';
       iconHtml = `<div class="marker-plane" style="transform: rotate(${heading}deg); color: ${color};">✈</div>`;
@@ -285,7 +291,7 @@ class GlobeMapEngine {
     } else if (layerType === 'SATELLITE') {
       iconHtml = `<div class="marker-satellite" style="color: #A855F7;">◈</div>`;
     } else if (layerType === 'EARTHQUAKE') {
-      const mag = props.metadata ? props.metadata.magnitude || 4.5 : 4.5;
+      const mag = Number(props.metadata?.magnitude) || 4.5;
       const size = Math.min(32, Math.max(12, mag * 4));
       iconHtml = `<div class="marker-quake" style="width:${size}px; height:${size}px; background: rgba(249,115,22,0.4); border: 2px solid #F97316; border-radius: 50%;"></div>`;
     } else if (layerType === 'CAMERA') {
@@ -307,8 +313,8 @@ class GlobeMapEngine {
     const speedStr = props.speed_kts ? `${Math.round(props.speed_kts)} kts` : 'Stationary';
     const altStr = props.altitude_m ? `${Math.round(props.altitude_m)}m` : 'Surface';
     marker.bindTooltip(
-      `<div style="font-weight:700; color:#38BDF8;">${props.display_label || props.callsign_or_name || 'Asset'}</div>` +
-      `<div style="font-size:10px; color:#94A3B8;">${props.layer_type} · ${speedStr} · ${altStr} · ${Math.round(heading)}°</div>`,
+      `<div style="font-weight:700; color:#38BDF8;">${esc(props.display_label || props.callsign_or_name || 'Asset')}</div>` +
+      `<div style="font-size:10px; color:#94A3B8;">${esc(props.layer_type)} · ${esc(props.telemetry_status)} · ${speedStr} · ${altStr} · ${Math.round(heading)}°</div>`,
       { className: 'tactical-tooltip', direction: 'top', offset: [0, -12] }
     );
 
@@ -323,7 +329,7 @@ class GlobeMapEngine {
 
     // Register kinetic tracking for forward dead reckoning
     const velMps = props.velocity_mps || (props.speed_kts ? props.speed_kts * 0.514444 : 0);
-    if (velMps > 1.0 && (layerType === 'AIRCRAFT' || layerType === 'VESSEL')) {
+    if (props.telemetry_status === 'LIVE' && velMps > 1.0 && (layerType === 'AIRCRAFT' || layerType === 'VESSEL')) {
       const trackId = props.track_id || `${props.entity_id}_${lat}_${lon}`;
       this.kineticMap.set(trackId, {
         marker,
@@ -334,9 +340,6 @@ class GlobeMapEngine {
         lastExtrapolated: performance.now()
       });
     }
-
-    return marker;
-  }
 
     return marker;
   }
@@ -381,7 +384,7 @@ class GlobeMapEngine {
               fillOpacity: 0.12,
               weight: 2,
               dashArray: '5, 5'
-            }).bindTooltip(`<b>⬟ ${z.name}</b><br>Severity: ${z.min_severity}`, { sticky: true });
+            }).bindTooltip(`<b>⬟ ${esc(z.name)}</b><br>Severity: ${esc(z.min_severity)}`, { sticky: true });
             this.geofenceLayerGroup.addLayer(lPoly);
           }
         });
@@ -412,7 +415,7 @@ class GlobeMapEngine {
           lng,
           size: p.layer_type === 'SATELLITE' ? 0.35 : 0.2,
           color,
-          name: p.display_label || p.callsign_or_name || 'Asset',
+          name: esc(p.display_label || p.callsign_or_name || 'Asset'),
           props: p
         });
       }
@@ -460,6 +463,21 @@ class GlobeMapEngine {
       if (el) el.textContent = count.toLocaleString();
     };
 
+    const setStatus = (id, matches) => {
+      const badge = document.getElementById(id)?.nextElementSibling;
+      if (!badge) return;
+      const statuses = new Set(features.map(f => f.properties || {}).filter(matches).map(p => p.telemetry_status));
+      const shown = ['LIVE', 'HISTORICAL', 'DELAYED', 'ORBITAL_PROPAGATED', 'OFFLINE_BOOTSTRAP'].find(s => statuses.has(s));
+      badge.textContent = { ORBITAL_PROPAGATED: 'SGP4', OFFLINE_BOOTSTRAP: 'SAMPLE' }[shown] || shown || 'NO DATA';
+      badge.className = `badge-telemetry ${statusClass(shown)}`;
+    };
+    setStatus('count-aircraft', p => p.layer_type === 'AIRCRAFT' && !p.is_military);
+    setStatus('count-military', p => p.layer_type === 'AIRCRAFT' && p.is_military);
+    setStatus('count-vessels', p => p.layer_type === 'VESSEL');
+    setStatus('count-satellites', p => p.layer_type === 'SATELLITE');
+    setStatus('count-quakes', p => p.layer_type === 'EARTHQUAKE');
+    setStatus('count-cameras', p => p.layer_type === 'CAMERA');
+
     setCounter('count-aircraft', counts.AIRCRAFT);
     setCounter('count-military', counts.MILITARY_AIRCRAFT);
     setCounter('count-vessels', counts.VESSEL);
@@ -479,25 +497,26 @@ class GlobeMapEngine {
     if (this.satellitesTimer) clearInterval(this.satellitesTimer);
     // Poll satellite positions every 15s to propagate orbital step
     this.satellitesTimer = setInterval(async () => {
-      if (!this.activeLayers.SATELLITE) return;
+      if (!this.activeLayers.SATELLITE || this.isReplaying()) return;
       try {
         const res = await fetch('/api/v1/geospatial/satellites');
         if (res.ok) {
           const sats = await res.json();
           // Merge satellite points into current layer view
-          if (this.markerGroups.SATELLITE) {
+          if (this.markerGroups.SATELLITE && !this.isReplaying()) {
             this.markerGroups.SATELLITE.clearLayers();
             sats.forEach(s => {
               if (s.lat != null && s.lon != null) {
                 const marker = this.createEntityMarker(s.lat, s.lon, {
                   layer_type: 'SATELLITE',
-                  display_label: `${s.satellite_name} (${s.norad_cat_id})`,
-                  callsign_or_name: s.satellite_name,
-                  altitude_m: (s.alt_km || 0) * 1000,
-                  speed_kts: (s.velocity_kms || 0) * 1943.84,
-                  telemetry_status: 'SGP4',
-                  source_network: 'CelesTrak SGP4',
-                  metadata: s
+                  entity_id: s.entity_id,
+                  display_label: `${s.metadata_json.sat_name} (${s.metadata_json.norad_id})`,
+                  callsign_or_name: s.metadata_json.sat_name,
+                  altitude_m: s.altitude_m,
+                  speed_kts: s.velocity_mps * 1.94384,
+                  telemetry_status: s.telemetry_status,
+                  source_network: s.source_network,
+                  metadata: s.metadata_json
                 });
                 if (marker) this.markerGroups.SATELLITE.addLayer(marker);
               }
@@ -598,8 +617,6 @@ class GlobeMapEngine {
         if (spdVal) spdVal.textContent = `${this.minSpeedFilter} KTS`;
         this.renderLayers();
       });
-    }
-  }
     }
   }
 }
