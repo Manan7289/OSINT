@@ -5,7 +5,6 @@ M06: W3C PROV Lineage DAG, Dong Copying Detection & Subjective Logic Fusion Engi
 
 from __future__ import annotations
 
-import math
 from typing import Any, Dict, List, Optional, Tuple
 
 # Mapping NATO Admiralty Code to Subjective Logic Opinions (belief, disbelief, uncertainty)

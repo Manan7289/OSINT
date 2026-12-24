@@ -1,21 +1,19 @@
 """backend/collectors/maritime_adapter.py - Live Maritime AIS Vessel Tracking.
 
-Ingests real-time maritime AIS telemetry from Digitraffic Marine REST API
-(and optional AISStream.io WebSocket), normalizes into VESSEL entities and 4D geo_tracks,
-cross-references the OFAC SDN Sanctions Index, and detects AIS dark-ship gaps.
+Ingests AIS positions from the Digitraffic Marine REST API (Finnish and Baltic waters),
+normalizes them into VESSEL tracks and cross-references the OFAC SDN index.
+A small bundled sample is used only when the live feed returns nothing.
 """
 
 from __future__ import annotations
 
 import datetime
-import gzip
 import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import urllib.request
-import urllib.error
 
+from backend.collectors.feed_client import fetch_json, is_offline, normalize_records, report_time
 from backend.collectors.sanctions_loader import sanctions_loader
 from backend.core.database import DatabaseManager, db
 from backend.core.security import CircuitBreaker
@@ -38,49 +36,30 @@ class MaritimeAdapter:
         bbox: Optional[tuple[float, float, float, float]] = None,
         max_results: int = 1500,
     ) -> List[Dict[str, Any]]:
-        """Fetches active vessel AIS locations from live Digitraffic and strategic chokepoint models."""
+        """Fetches active vessel AIS locations from Digitraffic, or the bundled sample if that fails."""
         tracks: List[Dict[str, Any]] = []
 
         # 1. Try Digitraffic Marine AIS REST with gzip compression
-        if self.circuit_breaker.allow_request("digitraffic_ais"):
+        if not is_offline(self.db) and self.circuit_breaker.allow_request("digitraffic_ais"):
             try:
-                url = DIGITRAFFIC_AIS_URL
+                features = fetch_json(DIGITRAFFIC_AIS_URL).get("features") or []
+                live = normalize_records(features, self._normalize_digitraffic_feature)
                 if bbox:
                     min_lon, min_lat, max_lon, max_lat = bbox
-                    url += f"?fromX={min_lon}&fromY={min_lat}&toX={max_lon}&toY={max_lat}"
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "User-Agent": "LocalOSINT/3.0 (contact: intelligence@localosint.org)",
-                        "Accept": "application/json",
-                        "Accept-Encoding": "gzip",
-                    }
-                )
-                with urllib.request.urlopen(req, timeout=8.0) as resp:
-                    if resp.status == 200:
-                        raw = resp.read()
-                        if resp.info().get("Content-Encoding") == "gzip":
-                            raw = gzip.decompress(raw)
-                        data = json.loads(raw.decode("utf-8"))
-                        features = data.get("features", [])
-                        for feat in features[:max_results]:
-                            track = self._normalize_digitraffic_feature(feat)
-                            if track:
-                                tracks.append(track)
-                        self.circuit_breaker.record_success("digitraffic_ais")
+                    live = [t for t in live if min_lat <= t["lat"] <= max_lat and min_lon <= t["lon"] <= max_lon]
+                live.sort(key=lambda t: t["observed_at"], reverse=True)
+                tracks = live[:max_results]
+                self.circuit_breaker.record_success("digitraffic_ais")
             except Exception as e:
                 logger.warning(f"Digitraffic AIS feed unreachable: {e}")
                 self.circuit_breaker.record_failure("digitraffic_ais")
 
-        # 2. Always merge global strategic chokepoint vessels (Hormuz, Bab-el-Mandeb, Taiwan, Malacca)
-        if BOOTSTRAP_MARITIME.exists():
+        # 2. Fall back to the bundled sample. It is never mixed with live positions.
+        if not tracks and BOOTSTRAP_MARITIME.exists():
             try:
                 with open(BOOTSTRAP_MARITIME, "r", encoding="utf-8") as f:
                     bootstrap_data = json.load(f)
-                    for b in bootstrap_data:
-                        t = self._normalize_bootstrap_vessel(b)
-                        if t and not any(existing.get("entity_id") == t.get("entity_id") for existing in tracks):
-                            tracks.append(t)
+                    tracks = normalize_records(bootstrap_data, self._normalize_bootstrap_vessel)
             except Exception as e:
                 logger.error(f"Error loading maritime bootstrap sample: {e}")
 
@@ -101,8 +80,8 @@ class MaritimeAdapter:
         if not mmsi:
             return None
 
-        sog = float(props.get("sog", 0.0))
-        cog = float(props.get("cog", 0.0))
+        sog = float(props.get("sog") or 0.0)
+        cog = float(props.get("cog") or 0.0)
         raw_hdg = props.get("heading")
         heading = float(raw_hdg) if raw_hdg is not None and float(raw_hdg) < 360.0 else cog
         nav_status = str(props.get("navStat", "0"))
@@ -111,7 +90,8 @@ class MaritimeAdapter:
         sanction_match = sanctions_loader.match_asset(mmsi=mmsi)
         is_sanctioned = 1 if sanction_match else 0
 
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        reported_ms = props.get("timestampExternal")
+        reported = report_time(reported_ms / 1000.0 if isinstance(reported_ms, (int, float)) else None)
         metadata = {
             "mmsi": mmsi,
             "vessel_name": f"M/V {mmsi}" if not sanction_match else sanction_match.get("sdn_name", f"M/V {mmsi}"),
@@ -125,7 +105,8 @@ class MaritimeAdapter:
         velocity_mps = sog * 0.514444
 
         return {
-            "track_id": f"ves_{mmsi}_{int(datetime.datetime.now(datetime.timezone.utc).timestamp())}",
+            "track_id": f"ves_{mmsi}_{int(reported.timestamp())}",
+            "source_network": "Digitraffic AIS",
             "entity_id": f"vessel:{mmsi}",
             "layer_type": "VESSEL",
             "lat": float(lat),
@@ -138,24 +119,7 @@ class MaritimeAdapter:
             "is_military": 0,
             "squawk": None,
             "metadata_json": metadata,
-            "observed_at": now,
-        }
-
-        return {
-            "track_id": f"ves_{mmsi}_{int(datetime.datetime.now(datetime.timezone.utc).timestamp())}",
-            "entity_id": f"vessel:{mmsi}",
-            "layer_type": "VESSEL",
-            "lat": float(lat),
-            "lon": float(lon),
-            "altitude_m": 0.0,
-            "velocity_mps": velocity_mps,
-            "heading_deg": heading,
-            "telemetry_status": "LIVE",
-            "is_sanctioned": is_sanctioned,
-            "is_military": 0,
-            "squawk": None,
-            "metadata_json": metadata,
-            "observed_at": now,
+            "observed_at": reported.isoformat(),
         }
 
     def _normalize_bootstrap_vessel(self, item: dict) -> Optional[Dict[str, Any]]:
@@ -172,6 +136,7 @@ class MaritimeAdapter:
 
         return {
             "track_id": f"boot_ves_{mmsi}",
+            "source_network": "Bundled sample",
             "entity_id": f"vessel:{mmsi}",
             "layer_type": "VESSEL",
             "lat": float(item.get("lat", 0.0)),

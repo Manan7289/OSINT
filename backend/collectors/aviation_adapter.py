@@ -13,9 +13,8 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import urllib.request
-import urllib.error
 
+from backend.collectors.feed_client import fetch_json, is_offline, normalize_records, report_time
 from backend.collectors.sanctions_loader import sanctions_loader
 from backend.core.database import DatabaseManager, db
 from backend.core.security import CircuitBreaker
@@ -42,47 +41,30 @@ class AviationAdapter:
     ) -> List[Dict[str, Any]]:
         """Fetches active flights from live APIs (or fallback bootstrap) and cross-references sanctions."""
         tracks: List[Dict[str, Any]] = []
+        online = not is_offline(self.db)
 
         # 1. Try ADSB.lol military flights first
-        if include_mil and self.circuit_breaker.allow_request("adsb_lol_mil"):
+        if online and include_mil and self.circuit_breaker.allow_request("adsb_lol_mil"):
             try:
-                req = urllib.request.Request(
-                    ADSBLOL_MIL_URL,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LocalOSINT/3.0"}
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    if resp.status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        ac_list = data.get("ac", [])
-                        for ac in ac_list[:max_results]:
-                            track = self._normalize_adsblol_flight(ac)
-                            if track:
-                                tracks.append(track)
-                        self.circuit_breaker.record_success("adsb_lol_mil")
+                data = fetch_json(ADSBLOL_MIL_URL, timeout=5.0)
+                tracks.extend(normalize_records((data.get("ac") or [])[:max_results], self._normalize_adsblol_flight))
+                self.circuit_breaker.record_success("adsb_lol_mil")
             except Exception as e:
                 logger.warning(f"ADSB.lol military feed unreachable: {e}")
                 self.circuit_breaker.record_failure("adsb_lol_mil")
 
         # 2. Try OpenSky Network for general aviation
-        if len(tracks) < max_results and self.circuit_breaker.allow_request("opensky"):
+        if online and len(tracks) < max_results and self.circuit_breaker.allow_request("opensky"):
             try:
                 url = OPENSKY_URL
                 if bbox:
                     min_lon, min_lat, max_lon, max_lat = bbox
                     url += f"?lamin={min_lat}&lomin={min_lon}&lamax={max_lat}&lomax={max_lon}"
-                req = urllib.request.Request(
-                    url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LocalOSINT/3.0"}
-                )
-                with urllib.request.urlopen(req, timeout=6.0) as resp:
-                    if resp.status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        states = data.get("states", []) or []
-                        for s in states[:max_results - len(tracks)]:
-                            track = self._normalize_opensky_state(s)
-                            if track:
-                                tracks.append(track)
-                        self.circuit_breaker.record_success("opensky")
+                states = fetch_json(url, timeout=6.0).get("states") or []
+                seen = {t["entity_id"] for t in tracks}
+                general = normalize_records(states[:max_results], self._normalize_opensky_state)
+                tracks.extend([t for t in general if t["entity_id"] not in seen][:max_results - len(tracks)])
+                self.circuit_breaker.record_success("opensky")
             except Exception as e:
                 logger.warning(f"OpenSky Network feed unreachable: {e}")
                 self.circuit_breaker.record_failure("opensky")
@@ -92,10 +74,7 @@ class AviationAdapter:
             try:
                 with open(BOOTSTRAP_AVIATION, "r", encoding="utf-8") as f:
                     bootstrap_data = json.load(f)
-                    for b in bootstrap_data:
-                        t = self._normalize_bootstrap_flight(b)
-                        if t:
-                            tracks.append(t)
+                    tracks = normalize_records(bootstrap_data, self._normalize_bootstrap_flight)
             except Exception as e:
                 logger.error(f"Error loading aviation bootstrap sample: {e}")
 
@@ -136,18 +115,19 @@ class AviationAdapter:
         # Squawk emergency detection
         is_emergency = squawk in ("7500", "7600", "7700")
 
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        reported = report_time(state[3])
         metadata = {
             "origin_country": state[2] or "",
             "callsign": callsign,
             "on_ground": bool(state[8]),
             "is_emergency": is_emergency,
             "sanction_program": sanction_match.get("program") if sanction_match else None,
-            "nac_p": 10,
+            "nac_p": None,  # not part of the OpenSky state vector
         }
 
         return {
-            "track_id": f"air_{icao24}_{int(datetime.datetime.now(datetime.timezone.utc).timestamp())}",
+            "track_id": f"air_{icao24}_{int(reported.timestamp())}",
+            "source_network": "OpenSky Network",
             "entity_id": f"aircraft:{icao24}",
             "layer_type": "AIRCRAFT",
             "lat": float(lat),
@@ -160,7 +140,7 @@ class AviationAdapter:
             "is_military": 0,
             "squawk": squawk,
             "metadata_json": metadata,
-            "observed_at": now,
+            "observed_at": reported.isoformat(),
         }
 
     def _normalize_adsblol_flight(self, ac: dict) -> Optional[Dict[str, Any]]:
@@ -179,26 +159,27 @@ class AviationAdapter:
         altitude_m = (float(alt_baro) * 0.3048) if isinstance(alt_baro, (int, float)) else 0.0
         gs = ac.get("gs")
         velocity_mps = (float(gs) * 0.514444) if isinstance(gs, (int, float)) else 0.0
-        track = float(ac.get("track", 0.0))
-        nac_p = ac.get("nac_p", 10)
+        track = float(ac.get("track") or 0.0)
+        nac_p = ac.get("nac_p")
 
         sanction_match = sanctions_loader.match_asset(icao24=icao24, tail_number=callsign)
         is_sanctioned = 1 if sanction_match else 0
         is_emergency = squawk in ("7500", "7600", "7700")
 
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        reported = report_time(datetime.datetime.now(datetime.timezone.utc).timestamp() - float(ac.get("seen_pos") or 0.0))
         metadata = {
             "callsign": callsign,
             "t": ac.get("t", ""),
             "is_military": True,
             "is_emergency": is_emergency,
             "nac_p": nac_p,
-            "gps_interference": nac_p <= 4 if isinstance(nac_p, int) else False,
+            "gps_interference": isinstance(nac_p, int) and nac_p <= 4,
             "sanction_program": sanction_match.get("program") if sanction_match else None,
         }
 
         return {
-            "track_id": f"mil_{icao24}_{int(datetime.datetime.now(datetime.timezone.utc).timestamp())}",
+            "track_id": f"mil_{icao24}_{int(reported.timestamp())}",
+            "source_network": "ADSB.lol (military feed)",
             "entity_id": f"aircraft:{icao24}",
             "layer_type": "AIRCRAFT",
             "lat": float(lat),
@@ -211,7 +192,7 @@ class AviationAdapter:
             "is_military": 1,
             "squawk": squawk,
             "metadata_json": metadata,
-            "observed_at": now,
+            "observed_at": reported.isoformat(),
         }
 
     def _normalize_bootstrap_flight(self, item: dict) -> Optional[Dict[str, Any]]:
@@ -225,6 +206,7 @@ class AviationAdapter:
 
         return {
             "track_id": f"boot_air_{icao24}",
+            "source_network": "Bundled sample",
             "entity_id": f"aircraft:{icao24}",
             "layer_type": "AIRCRAFT",
             "lat": float(item.get("lat", 0.0)),
@@ -239,7 +221,7 @@ class AviationAdapter:
             "metadata_json": {
                 "callsign": item.get("callsign", ""),
                 "origin_country": item.get("origin_country", ""),
-                "nac_p": item.get("nac_p", 10),
+                "nac_p": item.get("nac_p"),
                 "is_emergency": squawk in ("7500", "7600", "7700"),
                 "sanction_program": sanction_match.get("program") if sanction_match else None,
             },

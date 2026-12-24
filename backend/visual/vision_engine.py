@@ -1,25 +1,54 @@
 """backend/visual/vision_engine.py - OpenCV YuNet Face Detection, Blur Redaction & Quality Gate.
 
-Executes CPU-optimized YuNet face detection (with graceful fallback), Laplacian variance
-sharpness scoring, mandatory default bystander face blurring (Gaussian + mosaic pixelation),
-and SFace 128-D facial feature embedding.
+YuNet face detection, Laplacian variance sharpness scoring, bystander face blurring
+(on by default; Gaussian blur plus pixelation) and SFace 128-D face embeddings.
 """
 
 from __future__ import annotations
 
 import base64
+import io
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 
 logger = logging.getLogger(__name__)
 
 MODELS_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "models"
 YUNET_PATH = MODELS_DIR / "face_detection_yunet_2023mar.onnx"
 SFACE_PATH = MODELS_DIR / "face_recognition_sface_2021dec.onnx"
+
+
+MAX_IMAGE_PIXELS = 40_000_000
+
+
+def decode_image(image_bytes: bytes) -> np.ndarray:
+    """Decodes an image to BGR. Checks the declared size first, so a small file cannot expand to gigabytes."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as header:
+            width, height = header.size
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, SyntaxError) as e:
+        raise ValueError("The file is not a readable image.") from e
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(f"Image is too large ({width}x{height}; limit {MAX_IMAGE_PIXELS // 1_000_000} megapixels).")
+    img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError("The image format is not supported.")
+    return img
+
+
+def _overlap(a: List[float], b: List[float]) -> float:
+    """Intersection over union of two [x, y, width, height] boxes."""
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    return (w * h) / (a[2] * a[3] + b[2] * b[3] - w * h)
 
 
 class VisionEngine:
@@ -29,6 +58,7 @@ class VisionEngine:
         self.yunet_model_path = YUNET_PATH
         self.sface_model_path = SFACE_PATH
         self._sface_recognizer = None
+        self._sface_lock = threading.Lock()
 
     def analyze_image(
         self,
@@ -37,10 +67,7 @@ class VisionEngine:
         min_confidence: float = 0.75,
     ) -> Dict[str, Any]:
         """Detects faces, evaluates Laplacian sharpness, applies bystander blurring, and returns report."""
-        np_arr = np.frombuffer(image_bytes, np.uint8)
-        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Could not decode image bytes into valid CV2 frame.")
+        img = decode_image(image_bytes)
 
         height, width = img.shape[:2]
 
@@ -124,6 +151,10 @@ class VisionEngine:
             "quality_gate_passed": (laplacian_sharpness >= 40.0),
             "detector_mode": detector_mode,
             "faces_detected": len(face_records),
+            "redaction_warning": (
+                None if detector_mode == "YUNET_ONNX"
+                else "The YuNet model is unavailable. The skin-tone fallback misses faces, so check the image before sharing it."
+            ),
             "bystanders_blurred": blur_bystanders,
             "faces": face_records,
             "processed_image_b64": redacted_base64,
@@ -159,6 +190,7 @@ class VisionEngine:
                             "bbox": [float(x), float(y), float(w), float(h)],
                             "confidence": float(conf),
                             "landmarks": landmarks,
+                            "raw": d,
                         })
                 return faces, "YUNET_ONNX"
             except Exception as e:
@@ -166,7 +198,7 @@ class VisionEngine:
 
         # Fallback skin-tone & contour detector when ONNX is absent
         faces = self._detect_faces_fallback(img)
-        return faces, "HAAR_FALLBACK"
+        return faces, "SKIN_TONE_FALLBACK"
 
     def _detect_faces_fallback(self, img: np.ndarray) -> List[Dict[str, Any]]:
         """Lightweight color/contour fallback face detector for offline environments."""
@@ -196,45 +228,35 @@ class VisionEngine:
         return faces[:10]
 
     def extract_face_embedding(self, image_bytes: bytes, bbox: Optional[List[int]] = None) -> np.ndarray:
-        """Extracts a 128-D L2-normalized face embedding."""
-        np_arr = np.frombuffer(image_bytes, np.uint8)
-        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Could not decode image for embedding extraction.")
+        """Returns the 128-D L2-normalised SFace embedding of the one face in an image.
 
-        if bbox:
-            x, y, w, h = bbox
-            h_img, w_img = img.shape[:2]
-            crop = img[max(0, y):min(h_img, y + h), max(0, x):min(w_img, x + w)]
-        else:
-            crop = img
+        Raises ValueError unless exactly one face is found (or one matches `bbox`), and
+        RuntimeError if the models are missing. There is no approximate fallback: comparing
+        anything but SFace embeddings against the SFace threshold would produce false matches.
+        """
+        if not (self.yunet_model_path.exists() and self.sface_model_path.exists()):
+            raise RuntimeError("Face models are missing from data/models, so faces cannot be compared.")
 
-        if crop.size == 0:
-            crop = img
+        img = decode_image(image_bytes)
+        faces, mode = self._detect_faces_raw(img)
+        if mode != "YUNET_ONNX":
+            raise RuntimeError("Face detection is unavailable, so faces cannot be compared.")
+        if bbox is not None:
+            faces = [f for f in faces if _overlap(f["bbox"], bbox) >= 0.5]
+        if not faces:
+            raise ValueError("No face was detected in the image or selected area.")
+        if len(faces) > 1:
+            raise ValueError(f"{len(faces)} faces were detected. Select one with bbox or crop the image.")
 
-        # Try SFace ONNX if present
-        if self.sface_model_path.exists():
-            try:
-                if self._sface_recognizer is None:
-                    self._sface_recognizer = cv2.FaceRecognizerSF.create(str(self.sface_model_path), "")
-                aligned = cv2.resize(crop, (112, 112))
-                emb = self._sface_recognizer.feature(aligned)
-                norm = np.linalg.norm(emb)
-                if norm > 1e-6:
-                    return (emb / norm).flatten().astype(np.float32)
-            except Exception as e:
-                logger.debug(f"SFace execution error: {e}")
-
-        # Deterministic 128-D embedding fallback (DCT-based 128-D vector)
-        resized = cv2.resize(crop, (64, 64))
-        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        dct_vals = cv2.dct(gray)
-        # Extract 128 low-frequency coefficients
-        sub = dct_vals[:12, :12].flatten()[:128]
-        if len(sub) < 128:
-            sub = np.pad(sub, (0, 128 - len(sub)))
-        norm = np.linalg.norm(sub)
-        return (sub / norm).astype(np.float32) if norm > 1e-6 else np.zeros(128, dtype=np.float32)
+        with self._sface_lock:
+            if self._sface_recognizer is None:
+                self._sface_recognizer = cv2.FaceRecognizerSF.create(str(self.sface_model_path), "")
+            aligned = self._sface_recognizer.alignCrop(img, faces[0]["raw"])
+            emb = self._sface_recognizer.feature(aligned).flatten().astype(np.float32)
+        norm = float(np.linalg.norm(emb))
+        if norm < 1e-6:
+            raise ValueError("No usable face features could be extracted.")
+        return emb / norm
 
     @staticmethod
     def cosine_similarity(emb1: np.ndarray, emb2: np.ndarray) -> float:

@@ -1,20 +1,22 @@
 """backend/collectors/sanctions_loader.py - US Treasury OFAC SDN Sanctions Loader & Indexer.
 
-Argos Atlas-style automatic cross-referencing against OFAC SDN sanctioned vessels and aircraft.
-Supports live upstream CSV download with conditional caching and offline bootstrap fallback.
+Cross-references vessels and aircraft against the OFAC SDN list. The live CSV is refreshed
+daily. Until it has been downloaded once, a small bundled sample is used instead.
 """
 
 from __future__ import annotations
 
 import csv
+import datetime
 import io
 import json
 import logging
+import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import urllib.request
-import urllib.error
 
+from backend.collectors.feed_client import fetch_text, is_offline
 from backend.core.database import DatabaseManager, db
 from backend.core.security import CircuitBreaker
 
@@ -22,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 BOOTSTRAP_SDN_FILE = Path(__file__).resolve().parent.parent.parent / "data" / "bootstrap" / "ofac_sdn_sample.json"
 LIVE_OFAC_SDN_CSV = "https://www.treasury.gov/ofac/downloads/sdn.csv"
+REFRESH_INTERVAL = datetime.timedelta(hours=24)
 
 
 class SanctionsLoader:
@@ -31,59 +34,68 @@ class SanctionsLoader:
         self.db = database
         self.circuit_breaker = CircuitBreaker(failure_threshold=3, cooldown_seconds=120.0)
         self._memory_index: Dict[str, Dict[str, Any]] = {}
-        self.load_sanctions()
+        self._refresh_lock = threading.Lock()
+        self.load_local()
+
+    @property
+    def source(self) -> str:
+        """LIVE if the index holds the downloaded OFAC list, SAMPLE if it holds the bundled one."""
+        return self.db.get_settings().get("sanctions_source", "SAMPLE")
 
     def count(self) -> int:
         """Returns the number of indexed sanction keys."""
         return len(self._memory_index)
 
+    def load_local(self) -> int:
+        """Loads the stored list, or the bundled sample. Never touches the network."""
+        cached = self._load_from_db()
+        if cached or not BOOTSTRAP_SDN_FILE.exists():
+            return cached
+        try:
+            records = json.loads(BOOTSTRAP_SDN_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            logger.error(f"Error reading OFAC bootstrap sample: {e}")
+            return 0
+        self.db.replace_sanctions(records)
+        self.db.set_setting("sanctions_source", "SAMPLE")
+        self._build_memory_cache(records)
+        return len(records)
+
     def load_sanctions(self, force_refresh: bool = False) -> int:
-        """Loads sanctions records from SQLite, live upstream CSV, or bootstrap sample."""
-        records: List[Dict[str, Any]] = []
+        """Refreshes the list from OFAC when it is due, and returns the number of records in use."""
+        with self._refresh_lock:
+            if not self._memory_index:
+                self.load_local()
+            if (force_refresh or self._is_stale()) and not is_offline(self.db) and self.circuit_breaker.allow_request("ofac_sdn"):
+                try:
+                    records = self._parse_ofac_csv(fetch_text(LIVE_OFAC_SDN_CSV, timeout=20.0))
+                    if not records:
+                        raise ValueError("no records in the response")
+                    self.db.replace_sanctions(records)
+                    self.db.set_setting("sanctions_source", "LIVE")
+                    self.db.set_setting("sanctions_fetched_at", datetime.datetime.now(datetime.timezone.utc).isoformat())
+                    self._build_memory_cache(records)
+                    self.circuit_breaker.record_success("ofac_sdn")
+                    logger.info(f"Loaded {len(records)} sanctions records from OFAC")
+                except Exception as e:
+                    logger.warning(f"Could not refresh the OFAC SDN list: {e}; keeping the stored copy")
+                    self.circuit_breaker.record_failure("ofac_sdn")
+            return self.db.count_sanctions()
 
-        # If already populated in database and not forced, build memory cache
-        if not force_refresh:
-            cached = self._load_from_db()
-            if cached > 0:
-                return cached
-
-        # Attempt live fetch if circuit breaker allows
-        if self.circuit_breaker.allow_request("ofac_sdn"):
-            try:
-                req = urllib.request.Request(
-                    LIVE_OFAC_SDN_CSV,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LocalOSINT/3.0"}
-                )
-                with urllib.request.urlopen(req, timeout=8.0) as resp:
-                    if resp.status == 200:
-                        content = resp.read().decode("utf-8", errors="ignore")
-                        records = self._parse_ofac_csv(content)
-                        self.circuit_breaker.record_success("ofac_sdn")
-            except Exception as e:
-                logger.warning(f"Could not fetch live OFAC SDN CSV: {e}; falling back to bootstrap dataset")
-                self.circuit_breaker.record_failure("ofac_sdn")
-
-        # Fallback to local bootstrap sample
-        if not records and BOOTSTRAP_SDN_FILE.exists():
-            try:
-                with open(BOOTSTRAP_SDN_FILE, "r", encoding="utf-8") as f:
-                    records = json.load(f)
-            except Exception as e:
-                logger.error(f"Error reading OFAC bootstrap sample: {e}")
-
-        # Persist to database & update in-memory lookup
-        if records:
-            inserted = self.db.upsert_sanctions_batch(records)
-            self._build_memory_cache(records)
-            logger.info(f"Loaded {len(records)} sanctions records ({inserted} indexed).")
-            return len(records)
-
-        return 0
+    def _is_stale(self) -> bool:
+        settings = self.db.get_settings()
+        if settings.get("sanctions_source") != "LIVE":
+            return True
+        try:
+            fetched = datetime.datetime.fromisoformat(settings.get("sanctions_fetched_at", ""))
+        except ValueError:
+            return True
+        return datetime.datetime.now(datetime.timezone.utc) - fetched > REFRESH_INTERVAL
 
     def _load_from_db(self) -> int:
         records = []
         with self.db.get_connection() as conn:
-            cur = conn.execute("SELECT * FROM sanctions_index LIMIT 50000;")
+            cur = conn.execute("SELECT * FROM sanctions_index;")
             for row in cur.fetchall():
                 records.append(dict(row))
         if records:
@@ -104,25 +116,16 @@ class SanctionsLoader:
             program = row[3].strip()
             remarks = row[11].strip() if len(row) > 11 else ""
 
-            # Extract MMSI, IMO, ICAO24, Tail from remarks
-            mmsi = None
-            imo = None
-            icao24 = None
-            tail = None
-            flag = None
+            def find(pattern: str) -> Optional[str]:
+                match = re.search(pattern, remarks, re.IGNORECASE)
+                return match.group(1).strip() if match else None
 
-            # Look for vessel identifiers in remarks
-            # e.g., "Vessel Registration Identification IMO 9167289; MMSI 422039000; flag Iran"
-            if "IMO " in remarks:
-                parts = remarks.split("IMO ")
-                if len(parts) > 1:
-                    imo = parts[1].split(";")[0].split()[0].strip()
-            if "MMSI " in remarks:
-                parts = remarks.split("MMSI ")
-                if len(parts) > 1:
-                    mmsi = parts[1].split(";")[0].split()[0].strip()
-            if "aircraft model" in remarks.lower() or "tail" in remarks.lower():
-                sdn_type = "AIRCRAFT"
+            # e.g. "Vessel Registration Identification IMO 1234567; MMSI 123456789"
+            imo = find(r"\bIMO\s+(\d{7})\b")
+            mmsi = find(r"\bMMSI\s+(\d{9})\b")
+            tail = find(r"\bAircraft Tail Number\s+([A-Z0-9-]+)")
+            icao24 = find(r"\bAircraft Mode S Transponder Code\s+([0-9A-F]{6})\b")
+            flag = row[9].strip() if row[9].strip() not in ("", "-0-") else None
 
             rec = {
                 "sanction_id": f"sdn_{ent_num}",
@@ -140,18 +143,19 @@ class SanctionsLoader:
         return records
 
     def _build_memory_cache(self, records: List[Dict[str, Any]]) -> None:
-        self._memory_index.clear()
+        index: Dict[str, Dict[str, Any]] = {}
         for r in records:
             if r.get("mmsi"):
-                self._memory_index[f"mmsi:{str(r['mmsi']).strip()}"] = r
+                index[f"mmsi:{str(r['mmsi']).strip()}"] = r
             if r.get("imo"):
-                self._memory_index[f"imo:{str(r['imo']).strip()}"] = r
+                index[f"imo:{str(r['imo']).strip()}"] = r
             if r.get("icao24"):
-                self._memory_index[f"icao:{str(r['icao24']).strip().lower()}"] = r
+                index[f"icao:{str(r['icao24']).strip().lower()}"] = r
             if r.get("tail_number"):
-                self._memory_index[f"tail:{str(r['tail_number']).strip().upper()}"] = r
+                index[f"tail:{self._tail_key(r['tail_number'])}"] = r
             if r.get("sdn_name"):
-                self._memory_index[f"name:{str(r['sdn_name']).strip().lower()}"] = r
+                index[f"name:{str(r['sdn_name']).strip().lower()}"] = r
+        self._memory_index = index
 
     def match_asset(
         self,
@@ -161,21 +165,24 @@ class SanctionsLoader:
         tail_number: Optional[str] = None,
         name: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Fast O(1) in-memory lookup followed by database fallback."""
+        """Looks an asset up in the in-memory index."""
         if mmsi and f"mmsi:{str(mmsi).strip()}" in self._memory_index:
             return self._memory_index[f"mmsi:{str(mmsi).strip()}"]
         if imo and f"imo:{str(imo).strip()}" in self._memory_index:
             return self._memory_index[f"imo:{str(imo).strip()}"]
         if icao24 and f"icao:{str(icao24).strip().lower()}" in self._memory_index:
             return self._memory_index[f"icao:{str(icao24).strip().lower()}"]
-        if tail_number and f"tail:{str(tail_number).strip().upper()}" in self._memory_index:
-            return self._memory_index[f"tail:{str(tail_number).strip().upper()}"]
+        if tail_number and f"tail:{self._tail_key(tail_number)}" in self._memory_index:
+            return self._memory_index[f"tail:{self._tail_key(tail_number)}"]
         if name and f"name:{str(name).strip().lower()}" in self._memory_index:
             return self._memory_index[f"name:{str(name).strip().lower()}"]
 
-        return self.db.match_sanction(
-            mmsi=mmsi, imo=imo, icao24=icao24, tail_number=tail_number, name=name
-        )
+        return None
+
+    @staticmethod
+    def _tail_key(tail: str) -> str:
+        """Transponders broadcast registrations without the hyphen (EP-ABC becomes EPABC)."""
+        return str(tail).strip().upper().replace("-", "")
 
 
 # Singleton

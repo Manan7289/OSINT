@@ -1,6 +1,6 @@
 """backend/core/spatiotemporal.py - Haversine Spatial Clustering & Kleinberg / Poisson Burst Z-Scores.
 
-M07: Graph Analytics (Leiden, IEF-PageRank, Adamic-Adar) & Spatiotemporal/Burst Engine.
+M07: spatiotemporal and burst analysis.
 """
 
 from __future__ import annotations
@@ -28,6 +28,29 @@ def haversine_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) ->
     )
     c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
     return round(r * c, 3)
+
+
+STALE_POSITION_MINUTES = 20
+MOVING_LAYERS = ("AIRCRAFT", "VESSEL")
+
+
+def position_age_minutes(track: Dict[str, Any], now: Optional[datetime.datetime] = None) -> float:
+    """Minutes since a position was reported (0 if its timestamp cannot be read)."""
+    try:
+        observed = datetime.datetime.fromisoformat(str(track.get("observed_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if observed.tzinfo is None:
+        observed = observed.replace(tzinfo=datetime.timezone.utc)
+    return ((now or datetime.datetime.now(datetime.timezone.utc)) - observed).total_seconds() / 60.0
+
+
+def current_telemetry_status(track: Dict[str, Any]) -> str:
+    """LIVE is only claimed for aircraft and vessels that reported recently."""
+    status = track.get("telemetry_status") or "UNKNOWN"
+    if status == "LIVE" and track.get("layer_type") in MOVING_LAYERS and position_age_minutes(track) > STALE_POSITION_MINUTES:
+        return "DELAYED"
+    return status
 
 
 def cluster_geolocations(
@@ -226,6 +249,22 @@ class SpatiotemporalEngine:
         }
 
 
+EARTH_RADIUS_KM = 6378.137  # WGS84 equatorial radius
+WGS84_E2 = 6.69437999014e-3
+
+
+def ecef_to_geodetic(x: float, y: float, z: float) -> Tuple[float, float, float]:
+    """Converts Earth-fixed coordinates in km to WGS84 latitude, longitude and height in km."""
+    p = math.hypot(x, y)
+    lat = math.atan2(z, p * (1.0 - WGS84_E2))
+    n = EARTH_RADIUS_KM
+    for _ in range(5):  # converges to well under a metre
+        n = EARTH_RADIUS_KM / math.sqrt(1.0 - WGS84_E2 * math.sin(lat) ** 2)
+        lat = math.atan2(z + WGS84_E2 * n * math.sin(lat), p)
+    height = p * math.cos(lat) + z * math.sin(lat) - EARTH_RADIUS_KM * math.sqrt(1.0 - WGS84_E2 * math.sin(lat) ** 2)
+    return math.degrees(lat), math.degrees(math.atan2(y, x)), height
+
+
 def propagate_satellite_tle(
     line1: str,
     line2: str,
@@ -242,10 +281,15 @@ def propagate_satellite_tle(
             "velocity_kms": float,
             "footprint_radius_km": float,
             "ground_track_90m": List[[lat, lon]],
+            "elements_epoch": ISO8601 string,
             "propagated_at": ISO8601 string
         }
+
+    Raises ValueError if SGP4 reports an error, for example because the orbit has decayed
+    since the elements were published.
     """
-    from sgp4.api import Satrec, jday
+    from sgp4.api import SGP4_ERRORS, Satrec, jday
+    from sgp4.conveniences import sat_epoch_datetime
 
     # Gracefully handle if called as propagate_satellite_tle(name, line1, line2)
     if not line1.strip().startswith("1 ") and line2.strip().startswith("1 "):
@@ -271,28 +315,21 @@ def propagate_satellite_tle(
             target_time.second + target_time.microsecond * 1e-6,
         )
         e, r, v = sat.sgp4(jd, fr)
-        if e != 0 or not r:
-            # Fallback approximate position on numerical divergence
-            return 0.0, 0.0, 420.0, 7.6, 2200.0
+        if e != 0:
+            raise ValueError(SGP4_ERRORS.get(e, f"SGP4 error {e}"))
 
-        t_jd = jd + fr
-        d = t_jd - 2451545.0
-        gmst_deg = (280.46061837 + 360.98564736629 * d) % 360.0
+        gmst_deg = (280.46061837 + 360.98564736629 * (jd + fr - 2451545.0)) % 360.0
         theta = math.radians(gmst_deg)
 
         x, y, z = r
-        x_pef = x * math.cos(theta) + y * math.sin(theta)
-        y_pef = -x * math.sin(theta) + y * math.cos(theta)
-        z_pef = z
+        x_ecef = x * math.cos(theta) + y * math.sin(theta)
+        y_ecef = -x * math.sin(theta) + y * math.cos(theta)
+        lat, lon, alt_km = ecef_to_geodetic(x_ecef, y_ecef, z)
 
-        lon = math.degrees(math.atan2(y_pef, x_pef))
-        lon = (lon + 180.0) % 360.0 - 180.0
-        lat = math.degrees(math.atan2(z_pef, math.sqrt(x_pef**2 + y_pef**2)))
-        r_mag = math.sqrt(x**2 + y**2 + z**2)
-        alt_km = max(160.0, r_mag - 6378.137)
-        vel_kms = math.sqrt(v[0]**2 + v[1]**2 + v[2]**2) if v else 7.66
-        footprint = 6378.137 * math.acos(min(1.0, 6378.137 / max(6378.138, r_mag)))
-        return round(lat, 4), round(lon, 4), round(alt_km, 1), round(vel_kms, 2), round(footprint, 1)
+        # Radius on the ground of the area from which the satellite is above the horizon
+        footprint = EARTH_RADIUS_KM * math.acos(min(1.0, EARTH_RADIUS_KM / math.sqrt(x**2 + y**2 + z**2)))
+        speed = math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2)
+        return round(lat, 4), round(lon, 4), round(alt_km, 1), round(speed, 2), round(footprint, 1)
 
     cur_lat, cur_lon, cur_alt, cur_vel, cur_fp = _propagate_at(dt)
 
@@ -300,7 +337,10 @@ def propagate_satellite_tle(
     ground_track = []
     for step in range(18):
         future_dt = dt + datetime.timedelta(minutes=step * 5)
-        p_lat, p_lon, _, _, _ = _propagate_at(future_dt)
+        try:
+            p_lat, p_lon, _, _, _ = _propagate_at(future_dt)
+        except ValueError:
+            break
         ground_track.append([p_lat, p_lon])
 
     return {
@@ -310,6 +350,7 @@ def propagate_satellite_tle(
         "velocity_kms": cur_vel,
         "footprint_radius_km": cur_fp,
         "ground_track_90m": ground_track,
+        "elements_epoch": sat_epoch_datetime(sat).isoformat(),
         "propagated_at": dt.isoformat(),
     }
 
@@ -357,6 +398,7 @@ def detect_maritime_dark_gaps(
                         "displacement_km": round(dist_km, 2),
                         "last_reported_lat": p1["lat"],
                         "last_reported_lon": p1["lon"],
+                        "last_reported_at": p1["observed_at"],
                         "reappeared_lat": p2["lat"],
                         "reappeared_lon": p2["lon"],
                         "reappeared_at": p2["observed_at"],
@@ -407,7 +449,8 @@ def compute_gps_interference_zones(
     cluster_dist_km: float = 60.0,
 ) -> List[Dict[str, Any]]:
     """Aggregates aircraft reporting low Navigation Accuracy Category for Position (NACp <= 4)
-    into GPS/GNSS interference hazard zones (Argos Atlas style).
+    into possible GNSS interference zones. This is a heuristic: a single aircraft with a
+    faulty receiver also produces a low NACp.
     """
     degraded = []
     for ac in aircraft_tracks:
@@ -425,12 +468,13 @@ def compute_gps_interference_zones(
     clusters = cluster_geolocations(degraded, max_distance_km=cluster_dist_km)
     zones = []
     for c in clusters:
+        radius_km = max(25.0, c["radius_km"])
+        reported = [p["nac_p"] for p in c["points"] if isinstance(p["nac_p"], (int, float))]
         poly_coords = []
         for angle in range(0, 360, 30):
-            import math
             rad = math.radians(angle)
-            d_lat = (c["radius_km"] / 111.0) * math.cos(rad)
-            d_lon = (c["radius_km"] / (111.0 * math.cos(math.radians(c["centroid_latitude"])))) * math.sin(rad)
+            d_lat = (radius_km / 111.0) * math.cos(rad)
+            d_lon = (radius_km / (111.0 * max(0.01, math.cos(math.radians(c["centroid_latitude"]))))) * math.sin(rad)
             poly_coords.append([round(c["centroid_longitude"] + d_lon, 5), round(c["centroid_latitude"] + d_lat, 5)])
         poly_coords.append(poly_coords[0])
 
@@ -438,10 +482,10 @@ def compute_gps_interference_zones(
             "zone_id": f"gpsjam_{c['cluster_id']}",
             "center_lat": c["centroid_latitude"],
             "center_lon": c["centroid_longitude"],
-            "radius_km": max(25.0, c["radius_km"]),
+            "radius_km": radius_km,
             "polygon": [poly_coords],
             "aircraft_count": c["point_count"],
-            "avg_nacp": 2,
+            "avg_nacp": round(sum(reported) / len(reported), 1) if reported else None,
             "severity": "CRITICAL" if c["point_count"] >= 3 else "HIGH",
             "type": "GNSS_INTERFERENCE",
             "detected_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -451,7 +495,6 @@ def compute_gps_interference_zones(
 
 def calculate_bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Calculates initial bearing from point 1 to point 2 in degrees [0, 360)."""
-    import math
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     delta_lambda = math.radians(lon2 - lon1)
     y = math.sin(delta_lambda) * math.cos(phi2)
@@ -469,11 +512,9 @@ def find_proximate_assets(
     limit: int = 50,
     database: Optional[DatabaseManager] = None,
 ) -> List[Dict[str, Any]]:
-    """Argos Atlas-style spatial proximity correlation:
-    Discovers all kinetic assets and infrastructure (aircraft, vessels, cameras, hazards) within radius_km.
-    """
+    """Finds the latest known position of every tracked asset within radius_km of a point."""
     db_instance = database or db
-    tracks = db_instance.query_geo_tracks(layer_types=layer_types, limit=2000)
+    tracks = db_instance.query_geo_tracks(layer_types=layer_types, limit=20000, latest_only=True)
 
     proximate = []
     for t in tracks:
@@ -482,7 +523,7 @@ def find_proximate_assets(
         if lat is None or lon is None:
             continue
         dist = haversine_distance_km(center_lat, center_lon, lat, lon)
-        if 0.001 < dist <= radius_km:
+        if dist <= radius_km:
             bearing = calculate_bearing(center_lat, center_lon, lat, lon)
             proximate.append({
                 "track_id": t.get("track_id"),
@@ -498,7 +539,8 @@ def find_proximate_assets(
                 "speed_kts": t.get("speed_kts"),
                 "is_sanctioned": t.get("is_sanctioned", False),
                 "is_military": t.get("is_military", False),
-                "telemetry_status": t.get("telemetry_status", "LIVE"),
+                "telemetry_status": current_telemetry_status(t),
+                "observed_at": t.get("observed_at"),
             })
 
     proximate.sort(key=lambda x: x["distance_km"])

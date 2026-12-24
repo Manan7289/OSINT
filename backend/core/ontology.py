@@ -9,7 +9,8 @@ from enum import Enum
 import ipaddress
 import re
 import unicodedata
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, Field
 
@@ -217,6 +218,10 @@ FTM_SCHEMAS = {
     "Satellite",
     "Camera",
     "VisualAsset",
+    "URL",
+    "MD5",
+    "SHA1",
+    "SHA256",
 }
 
 # RIOT-Lite: Common Shared Infrastructure that should not collapse the graph
@@ -286,17 +291,13 @@ def canonicalize_entity(ftm_schema: str, raw_value: str) -> Tuple[str, str, bool
     Returns:
         (canonical_value: str, display_label: str, is_shared_infra: bool)
     """
-    if ftm_schema not in FTM_SCHEMAS:
-        ftm_schema = "Domain"  # fallback safe default
-
     val = raw_value.strip()
     is_shared = False
 
     if ftm_schema in ("Domain", "Subdomain"):
         val = val.lower().rstrip(".")
         if val.startswith("http://") or val.startswith("https://"):
-            from urllib.parse import urlparse
-            parsed = urlparse(val)
+            parsed = urlsplit(val)
             val = (parsed.hostname or val).lower().rstrip(".")
         if idna:
             try:
@@ -307,6 +308,15 @@ def canonicalize_entity(ftm_schema: str, raw_value: str) -> Tuple[str, str, bool
         display = val
         if val in RIOT_LITE_SHARED_DOMAINS or any(val.endswith("." + d) for d in RIOT_LITE_SHARED_DOMAINS):
             is_shared = True
+
+    elif ftm_schema == "URL":
+        # Only the scheme and host are case-insensitive. Two paths on one site are two URLs.
+        display = val
+        try:
+            parts = urlsplit(val)
+            val = urlunsplit(parts._replace(netloc=parts.netloc.lower()))
+        except ValueError:
+            pass
 
     elif ftm_schema in ("IPv4Address", "IPv6Address"):
         try:

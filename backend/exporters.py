@@ -1,17 +1,49 @@
 """backend/exporters.py - Multi-Format Export Engine (JSON, CSV, STIX 2.1, FtM JSONL, W3C PROV).
 
-M09: FastAPI REST/WebSocket Server & Multi-Format Export Engine.
+The FtM output is FollowTheMoney-style JSON Lines: it uses this project's own schema names.
 """
 
 from __future__ import annotations
 
 import csv
+import datetime
 import io
 import json
+import re
 import uuid
 from typing import Any, Dict, List
 
 from backend.core.database import DatabaseManager, db
+
+
+def _csv_safe(value: Any) -> Any:
+    """Stops spreadsheet programs from running collected text as a formula."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
+def _stix_time(value: Any) -> str:
+    try:
+        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        dt = datetime.datetime.now(datetime.timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+# Schemas with a direct STIX cyber-observable equivalent
+STIX_VALUE_OBSERVABLES = {
+    "Domain": "domain-name",
+    "Subdomain": "domain-name",
+    "IPv4Address": "ipv4-addr",
+    "IPv6Address": "ipv6-addr",
+    "URL": "url",
+    "Email": "email-addr",
+}
+STIX_HASHES = {"MD5": "MD5", "SHA1": "SHA-1", "SHA256": "SHA-256"}
+INDICATOR_RISK_THRESHOLD = 70
 
 
 def export_workspace_json(workspace_id: str, database: DatabaseManager = db) -> Dict[str, Any]:
@@ -49,13 +81,13 @@ def export_workspace_csv(workspace_id: str, database: DatabaseManager = db) -> s
     ])
 
     for e in entities:
-        writer.writerow([
+        writer.writerow([_csv_safe(v) for v in (
             e["id"], e["ftm_schema"], e["canonical_value"], e["display_label"],
             e.get("sl_belief", 0.75), e.get("risk_score", 0),
             e.get("is_staged", 0), e.get("is_shared_infra", 0),
             e.get("independent_source_count", 1),
             e.get("first_seen_at", ""), e.get("last_seen_at", ""),
-        ])
+        )])
 
     return output.getvalue()
 
@@ -68,84 +100,52 @@ def export_workspace_stix(workspace_id: str, database: DatabaseManager = db) -> 
 
     entities = database.list_entities(workspace_id=workspace_id, include_staged=False, limit=5000)
     claims = database.list_claims(workspace_id=workspace_id, limit=10000)
-
     stix_objects: List[Dict[str, Any]] = []
     stix_id_map: Dict[str, str] = {}
 
-    # Map entities to STIX Domain Objects (SDOs)
+    # Observables carry no timestamps; domain and relationship objects require them
     for e in entities:
-        schema = e["ftm_schema"]
-        val = e["canonical_value"]
-        lbl = e["display_label"]
+        schema, val, lbl = e["ftm_schema"], e["canonical_value"], e["display_label"]
         uid = uuid.uuid5(uuid.NAMESPACE_DNS, f"{workspace_id}:{e['id']}")
+        dated = {"created": _stix_time(e.get("first_seen_at")), "modified": _stix_time(e.get("last_seen_at"))}
+        asn = val.upper().removeprefix("AS")
+        pattern = None
 
-        if schema in ("Domain", "Subdomain"):
-            stix_id = f"infrastructure--{uid}"
-            sdo = {
-                "type": "infrastructure",
-                "spec_version": "2.1",
-                "id": stix_id,
-                "name": lbl,
-                "infrastructure_types": ["domain"],
-            }
-        elif schema in ("IPv4Address", "IPv6Address"):
-            stix_id = f"ipv4-addr--{uid}" if schema == "IPv4Address" else f"ipv6-addr--{uid}"
-            sdo = {
-                "type": "ipv4-addr" if schema == "IPv4Address" else "ipv6-addr",
-                "spec_version": "2.1",
-                "id": stix_id,
-                "value": val,
-            }
-        elif schema == "AutonomousSystem":
-            stix_id = f"autonomous-system--{uid}"
-            num = int(val.replace("AS", "")) if val.replace("AS", "").isdigit() else 0
-            sdo = {
-                "type": "autonomous-system",
-                "spec_version": "2.1",
-                "id": stix_id,
-                "number": num,
-                "name": lbl,
-            }
+        if schema in STIX_VALUE_OBSERVABLES:
+            stix_type = STIX_VALUE_OBSERVABLES[schema]
+            obj: Dict[str, Any] = {"type": stix_type, "value": val}
+            escaped = val.replace("\\", "\\\\").replace("'", "\\'")
+            pattern = f"[{stix_type}:value = '{escaped}']"
+        elif schema in STIX_HASHES:
+            obj = {"type": "file", "hashes": {STIX_HASHES[schema]: val}}
+            pattern = f"[file:hashes.'{STIX_HASHES[schema]}' = '{val}']"
+        elif schema == "AutonomousSystem" and asn.isdigit():
+            obj = {"type": "autonomous-system", "number": int(asn), "name": lbl}
         elif schema == "Vulnerability":
-            stix_id = f"vulnerability--{uid}"
-            sdo = {
-                "type": "vulnerability",
-                "spec_version": "2.1",
-                "id": stix_id,
-                "name": val,
-                "description": lbl,
-            }
-        elif schema in ("Company", "Organization"):
-            stix_id = f"identity--{uid}"
-            sdo = {
-                "type": "identity",
-                "spec_version": "2.1",
-                "id": stix_id,
-                "name": lbl,
-                "identity_class": "organization",
-            }
-        elif schema == "Person":
-            stix_id = f"identity--{uid}"
-            sdo = {
-                "type": "identity",
-                "spec_version": "2.1",
-                "id": stix_id,
-                "name": lbl,
-                "identity_class": "individual",
-            }
+            obj = {"type": "vulnerability", **dated, "name": val, "description": lbl}
+        elif schema in ("Company", "Organization", "Person"):
+            identity_class = "individual" if schema == "Person" else "organization"
+            obj = {"type": "identity", **dated, "name": lbl, "identity_class": identity_class}
         else:
-            stix_id = f"indicator--{uid}"
-            sdo = {
+            obj = {"type": "x-localosint-entity", **dated, "name": lbl, "entity_schema": schema, "value": val}
+
+        obj = {"type": obj.pop("type"), "spec_version": "2.1", "id": "", **obj}
+        obj["id"] = f"{obj['type']}--{uid}"
+        stix_id_map[e["id"]] = obj["id"]
+        stix_objects.append(obj)
+
+        if pattern and (e.get("risk_score") or 0) >= INDICATOR_RISK_THRESHOLD:
+            stix_objects.append({
                 "type": "indicator",
                 "spec_version": "2.1",
-                "id": stix_id,
+                "id": f"indicator--{uid}",
+                **dated,
                 "name": lbl,
-                "pattern": f"[{schema}:value = '{val}']",
+                "description": f"Observable with risk score {e['risk_score']}",
+                "pattern": pattern,
                 "pattern_type": "stix",
-            }
-
-        stix_id_map[e["id"]] = stix_id
-        stix_objects.append(sdo)
+                "valid_from": dated["created"],
+            })
 
     # Map claims to STIX Relationship Objects (SROs)
     for c in claims:
@@ -157,7 +157,9 @@ def export_workspace_stix(workspace_id: str, database: DatabaseManager = db) -> 
                 "type": "relationship",
                 "spec_version": "2.1",
                 "id": f"relationship--{rel_uid}",
-                "relationship_type": c["predicate"].lower().replace("_", "-"),
+                "created": _stix_time(c.get("first_observed_at")),
+                "modified": _stix_time(c.get("last_observed_at")),
+                "relationship_type": re.sub(r"[^a-z0-9]+", "-", c["predicate"].lower()).strip("-") or "related-to",
                 "source_ref": s_id,
                 "target_ref": o_id,
                 "confidence": int(c.get("sl_belief", 0.75) * 100),
@@ -189,9 +191,8 @@ def export_workspace_ftm(workspace_id: str, database: DatabaseManager = db) -> s
 
 
 def export_workspace_prov(workspace_id: str, database: DatabaseManager = db) -> Dict[str, Any]:
-    """Exports evidence artifacts and claims in W3C PROV-JSON standard format."""
+    """Exports evidence artifacts and their derivations as W3C PROV-JSON."""
     evidence = database.list_evidence(workspace_id=workspace_id, limit=5000)
-    claims = database.list_claims(workspace_id=workspace_id, limit=10000)
 
     prov_entities = {}
     prov_agents = {}

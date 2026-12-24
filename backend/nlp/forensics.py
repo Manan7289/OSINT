@@ -1,19 +1,23 @@
 """backend/nlp/forensics.py - PDF, DOCX, Image EXIF & File Forensics.
 
-M04: Two-Tier Hybrid NLP Extractor (Defang/Regex + ONNX GLiNER) & File Forensics.
+Reads metadata and text from uploaded files and runs the regex extractor over the text.
 """
 
 from __future__ import annotations
 
 import hashlib
 import io
-from typing import Any, Dict, Optional, Tuple
+import zipfile
+from typing import Any, Dict, List, Optional
 
 import docx
 import pypdf
 from PIL import ExifTags, Image
 
 from backend.nlp.extractor import compute_simhash_64, extractor
+
+
+MAX_DOCX_EXPANDED_BYTES = 200 * 1024 * 1024
 
 
 def _convert_dms_to_decimal(dms: Any, ref: str) -> Optional[float]:
@@ -66,6 +70,9 @@ def extract_docx_metadata(file_bytes: bytes) -> Dict[str, Any]:
     extracted_text: List[str] = []
 
     try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
+            if sum(i.file_size for i in archive.infolist()) > MAX_DOCX_EXPANDED_BYTES:
+                raise ValueError("document expands to more than 200 MB")
         doc = docx.Document(io.BytesIO(file_bytes))
         cp = doc.core_properties
         for attr in ["author", "last_modified_by", "created", "modified", "title", "subject", "category", "comments"]:
@@ -104,11 +111,9 @@ def extract_image_exif(file_bytes: bytes) -> Dict[str, Any]:
             for tag_id, value in exif.items():
                 tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
                 if tag_name == "GPSInfo":
-                    gps_dict = value
-                    if isinstance(gps_dict, dict):
-                        for g_id, g_val in gps_dict.items():
-                            g_name = ExifTags.GPSTAGS.get(g_id, str(g_id))
-                            gps_info[g_name] = g_val
+                    # The tag itself only holds an offset; the values are in a sub-directory
+                    for g_id, g_val in exif.get_ifd(ExifTags.IFD.GPSInfo).items():
+                        gps_info[ExifTags.GPSTAGS.get(g_id, str(g_id))] = g_val
                 elif isinstance(value, (str, int, float)):
                     meta[tag_name] = value
 

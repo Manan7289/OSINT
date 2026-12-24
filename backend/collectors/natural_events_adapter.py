@@ -1,7 +1,7 @@
 """backend/collectors/natural_events_adapter.py - Natural Disasters & Severe Hazards.
 
-Ingests USGS Earthquakes (2.5+ Day GeoJSON), NASA EONET v3 (Wildfires, Volcanoes, Storms),
-and NOAA National Weather Service Active Alerts into EVENT entities and 4D geo_tracks.
+Ingests USGS earthquakes (M2.5+, past day) and NASA EONET v3 open events (wildfires,
+volcanoes, storms) into event tracks.
 """
 
 from __future__ import annotations
@@ -11,9 +11,8 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import urllib.request
-import urllib.error
 
+from backend.collectors.feed_client import fetch_json, is_offline, normalize_records
 from backend.core.database import DatabaseManager, db
 from backend.core.security import CircuitBreaker
 
@@ -22,54 +21,36 @@ logger = logging.getLogger(__name__)
 BOOTSTRAP_EVENTS = Path(__file__).resolve().parent.parent.parent / "data" / "bootstrap" / "natural_events_bootstrap.json"
 USGS_EARTHQUAKES_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson"
 NASA_EONET_URL = "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=50"
-NOAA_ALERTS_URL = "https://api.weather.gov/alerts/active"
 
 
 class NaturalEventsAdapter:
-    """Natural hazards OSINT adapter ingesting seismic, wildfire, and weather alerts."""
+    """Natural hazards OSINT adapter ingesting earthquakes and EONET natural events."""
 
     def __init__(self, database: DatabaseManager = db) -> None:
         self.db = database
         self.circuit_breaker = CircuitBreaker(failure_threshold=3, cooldown_seconds=120.0)
 
     def fetch_live_events(self, max_results: int = 200) -> List[Dict[str, Any]]:
-        """Fetches active earthquakes, wildfires, and weather alerts from live APIs or fallback."""
+        """Fetches earthquakes and natural events from the live APIs, or the bundled sample if both fail."""
         tracks: List[Dict[str, Any]] = []
+        online = not is_offline(self.db)
 
         # 1. USGS Earthquakes
-        if self.circuit_breaker.allow_request("usgs_quakes"):
+        if online and self.circuit_breaker.allow_request("usgs_quakes"):
             try:
-                req = urllib.request.Request(
-                    USGS_EARTHQUAKES_URL,
-                    headers={"User-Agent": "LocalOSINT/3.0"}
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    if resp.status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        for feat in data.get("features", [])[:max_results]:
-                            t = self._normalize_usgs_quake(feat)
-                            if t:
-                                tracks.append(t)
-                        self.circuit_breaker.record_success("usgs_quakes")
+                features = fetch_json(USGS_EARTHQUAKES_URL, timeout=5.0).get("features") or []
+                tracks.extend(normalize_records(features[:max_results], self._normalize_usgs_quake))
+                self.circuit_breaker.record_success("usgs_quakes")
             except Exception as e:
                 logger.warning(f"USGS Earthquakes feed unreachable: {e}")
                 self.circuit_breaker.record_failure("usgs_quakes")
 
         # 2. NASA EONET Wildfires & Natural Events
-        if self.circuit_breaker.allow_request("nasa_eonet"):
+        if online and self.circuit_breaker.allow_request("nasa_eonet"):
             try:
-                req = urllib.request.Request(
-                    NASA_EONET_URL,
-                    headers={"User-Agent": "LocalOSINT/3.0"}
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    if resp.status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        for ev in data.get("events", [])[:50]:
-                            t = self._normalize_eonet_event(ev)
-                            if t:
-                                tracks.append(t)
-                        self.circuit_breaker.record_success("nasa_eonet")
+                events = fetch_json(NASA_EONET_URL, timeout=5.0).get("events") or []
+                tracks.extend(normalize_records(events[:50], self._normalize_eonet_event))
+                self.circuit_breaker.record_success("nasa_eonet")
             except Exception as e:
                 logger.warning(f"NASA EONET feed unreachable: {e}")
                 self.circuit_breaker.record_failure("nasa_eonet")
@@ -79,10 +60,7 @@ class NaturalEventsAdapter:
             try:
                 with open(BOOTSTRAP_EVENTS, "r", encoding="utf-8") as f:
                     bootstrap_data = json.load(f)
-                    for b in bootstrap_data:
-                        t = self._normalize_bootstrap_event(b)
-                        if t:
-                            tracks.append(t)
+                    tracks = normalize_records(bootstrap_data, self._normalize_bootstrap_event)
             except Exception as e:
                 logger.error(f"Error loading events bootstrap sample: {e}")
 
@@ -98,7 +76,7 @@ class NaturalEventsAdapter:
         if len(coords) < 2:
             return None
         lon, lat = coords[0], coords[1]
-        depth_km = coords[2] if len(coords) > 2 else 0.0
+        depth_km = (coords[2] if len(coords) > 2 else None) or 0.0
 
         props = feat.get("properties", {})
         mag = float(props.get("mag") or 0.0)
@@ -113,6 +91,7 @@ class NaturalEventsAdapter:
 
         return {
             "track_id": f"trk_eq_{event_id}",
+            "source_network": "USGS",
             "entity_id": f"event:earthquake:{event_id}",
             "layer_type": "EARTHQUAKE",
             "lat": float(lat),
@@ -153,6 +132,7 @@ class NaturalEventsAdapter:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         return {
             "track_id": f"trk_eonet_{ev_id}",
+            "source_network": "NASA EONET",
             "entity_id": f"event:eonet:{ev_id}",
             "layer_type": layer_type,
             "lat": float(lat),
@@ -167,6 +147,7 @@ class NaturalEventsAdapter:
             "metadata_json": {
                 "title": title,
                 "category": cat_title,
+                "event_date": latest_geom.get("date"),
                 "severity": "MEDIUM",
             },
             "observed_at": now,
@@ -176,6 +157,7 @@ class NaturalEventsAdapter:
         event_id = item.get("event_id", "")
         return {
             "track_id": f"boot_ev_{event_id}",
+            "source_network": "Bundled sample",
             "entity_id": f"event:{event_id}",
             "layer_type": item.get("event_type", "EVENT"),
             "lat": float(item.get("lat", 0.0)),
