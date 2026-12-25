@@ -1,0 +1,20 @@
+{
+  "about": "Public RSS and Atom feeds. Copy this file to news_feeds.local.json to change the list. reliability is the Admiralty grade of the outlet, kind is NEWS or FACT_CHECK. Only headline, summary, date and link are stored.",
+  "feeds": [
+    {"id": "un_news", "name": "UN News", "url": "https://news.un.org/feed/subscribe/en/news/all/rss.xml", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "bbc_world", "name": "BBC News World", "url": "https://feeds.bbci.co.uk/news/world/rss.xml", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "aljazeera", "name": "Al Jazeera", "url": "https://www.aljazeera.com/xml/rss/all.xml", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "dw_world", "name": "Deutsche Welle", "url": "https://rss.dw.com/rdf/rss-en-world", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "france24_en", "name": "France 24", "url": "https://www.france24.com/en/rss", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "guardian_world", "name": "The Guardian World", "url": "https://www.theguardian.com/world/rss", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "npr_world", "name": "NPR World", "url": "https://feeds.npr.org/1004/rss.xml", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "thehindu_intl", "name": "The Hindu International", "url": "https://www.thehindu.com/news/international/feeder/default.rss", "language": "en", "reliability": "B", "kind": "NEWS"},
+    {"id": "france24_fr", "name": "France 24 (français)", "url": "https://www.france24.com/fr/rss", "language": "fr", "reliability": "B", "kind": "NEWS"},
+    {"id": "dw_es", "name": "Deutsche Welle (español)", "url": "https://rss.dw.com/rdf/rss-sp-all", "language": "es", "reliability": "B", "kind": "NEWS"},
+    {"id": "fullfact", "name": "Full Fact", "url": "https://fullfact.org/feed/all/", "language": "en", "reliability": "B", "kind": "FACT_CHECK"},
+    {"id": "snopes", "name": "Snopes", "url": "https://www.snopes.com/feed/", "language": "en", "reliability": "B", "kind": "FACT_CHECK"},
+    {"id": "politifact", "name": "PolitiFact", "url": "https://www.politifact.com/rss/factchecks/", "language": "en", "reliability": "B", "kind": "FACT_CHECK"},
+    {"id": "boomlive", "name": "BOOM", "url": "https://www.boomlive.in/feeds.xml", "language": "en", "reliability": "B", "kind": "FACT_CHECK"},
+    {"id": "altnews", "name": "Alt News", "url": "https://www.altnews.in/feed/", "language": "en", "reliability": "B", "kind": "FACT_CHECK"}
+  ]
+}
