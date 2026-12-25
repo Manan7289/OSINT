@@ -56,6 +56,14 @@ def test_unsafe_urls_are_rejected(url):
     assert _validate_outbound_url(url) is False
 
 
+@pytest.mark.parametrize("host", ["2130706433", "0x7f.1", "127.1", "0177.0.0.1", "0x7f000001", "127.1."])
+def test_shorthand_addresses_are_refused_without_a_lookup(host, monkeypatch):
+    """Systems disagree on these forms, so the result must not depend on the resolver."""
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("the resolver was called"))
+    with pytest.raises(BlockedAddressError):
+        _resolve_public(host)
+
+
 def test_host_is_refused_if_any_address_is_internal(monkeypatch):
     answers = [(None, None, None, "", (a, 0)) for a in ("8.8.8.8", "10.0.0.5")]
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: answers)

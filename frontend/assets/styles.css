@@ -24,6 +24,7 @@
   --font-ui: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
   
+  --header-height: 48px;
   --shadow-hud: 0 8px 32px 0 rgba(0, 0, 0, 0.45);
 }
 
@@ -262,16 +263,31 @@ html, body {
   max-width: 180px;
 }
 
+/* The region buttons do not fit in the bar here, so they get a row of their own below it */
 @media (max-width: 1700px) {
+  :root {
+    --header-height: 82px;
+  }
+
   .region-presets {
-    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    height: 34px;
+    margin: 0;
+    padding: 0 16px;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-hud);
   }
 }
 
 /* ZONE 1: EARTH CANVAS (FULL SCREEN) */
 #map-viewport {
   position: absolute;
-  top: 48px;
+  top: var(--header-height);
   left: 0;
   right: 0;
   bottom: 68px;
@@ -337,7 +353,7 @@ html, body {
 
 /* ZONE 2: LEFT HUD (LAYER & SWEEP MANAGER) */
 #zone-2-hud {
-  top: 60px;
+  top: calc(var(--header-height) + 12px);
   left: 12px;
   width: 320px;
   bottom: 80px;
@@ -543,7 +559,7 @@ html, body {
 
 /* ZONE 4: RIGHT HUD (ENTITY, GRAPH & PROVENANCE INSPECTOR) */
 #zone-4-hud {
-  top: 60px;
+  top: calc(var(--header-height) + 12px);
   right: 12px;
   width: 400px;
   bottom: 80px;

@@ -86,8 +86,22 @@ def _is_public_ip(address: str) -> bool:
     return ip.is_global and not ip.is_multicast
 
 
+def _is_shorthand_ipv4(hostname: str) -> bool:
+    """True for forms like 127.1, 0x7f.1 or 2130706433. Some systems read these as IPv4 addresses."""
+    host = hostname.rstrip(".")
+    if ":" in host or not re.fullmatch(r"\d+|0x[0-9a-f]*", host.rsplit(".", 1)[-1], re.IGNORECASE):
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+        return False
+    except ValueError:
+        return True
+
+
 def _resolve_public(hostname: str) -> List[str]:
     """Resolves a host and returns its addresses. Refuses if any of them is not public."""
+    if _is_shorthand_ipv4(hostname):
+        raise BlockedAddressError(f"SSRF guard: '{hostname}' is not a standard IPv4 address")
     infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
     addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
     if not addresses or not all(_is_public_ip(a) for a in addresses):
