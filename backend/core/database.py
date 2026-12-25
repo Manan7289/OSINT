@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 
 from backend.core.config import DB_PATH, vault
+from backend.core.migrations import migrate
 from backend.core.ontology import (
     canonicalize_entity,
     encode_geohash,
@@ -530,12 +531,10 @@ class DatabaseManager:
         """Initializes database tables, indices, default connectors, and app settings."""
         with self.get_connection() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Set schema version
-            conn.execute("PRAGMA user_version = 2;")
-
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(entity_merge_ledger);")}
             if "merge_context_json" not in columns:
                 conn.execute("ALTER TABLE entity_merge_ledger ADD COLUMN merge_context_json TEXT NOT NULL DEFAULT '{}';")
+            migrate(conn)
 
             # Seed default connectors (existing rows keep the user's settings)
             now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -714,7 +713,12 @@ class DatabaseManager:
                         longitude = COALESCE(?, longitude),
                         geohash_8 = CASE WHEN ? != '' THEN ? ELSE geohash_8 END,
                         location_label = CASE WHEN ? != '' THEN ? ELSE location_label END,
-                        independent_source_count = independent_source_count + 1,
+                        -- With recorded evidence, _recount_sources counts the real sources instead
+                        independent_source_count = independent_source_count + NOT EXISTS (
+                            SELECT 1 FROM claims c JOIN claim_evidence ce ON ce.claim_id = c.id
+                            WHERE c.workspace_id = entities.workspace_id
+                              AND (c.subject_entity_id = entities.id OR c.object_entity_id = entities.id)
+                        ),
                         last_seen_at = ?,
                         properties_json = ?,
                         aliases_json = ?,
@@ -882,6 +886,7 @@ class DatabaseManager:
         proj_prob = b + (a * u)
         attr_json = json.dumps(attributes or {})
 
+        # Saying the same thing again adds evidence to the existing claim instead of a copy of it
         with self.get_connection() as conn:
             for eid in filter(None, (subject_entity_id, object_entity_id)):
                 if not conn.execute(
@@ -893,32 +898,64 @@ class DatabaseManager:
                     "SELECT 1 FROM evidence_artifacts WHERE id = ? AND workspace_id = ?;", (evid, workspace_id)
                 ).fetchone():
                     raise NotFoundError(f"Evidence {evid} not found in workspace {workspace_id}")
-            conn.execute(
+            repeated = conn.execute(
                 """
-                INSERT INTO claims (
-                    id, workspace_id, subject_entity_id, predicate,
-                    object_entity_id, object_literal, epistemic_status,
-                    sl_belief, sl_disbelief, sl_uncertainty, sl_base_rate,
-                    projected_probability, ief_edge_weight, attributes_json,
-                    valid_from, valid_until, first_observed_at, last_observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                SELECT id FROM claims
+                WHERE workspace_id = ? AND subject_entity_id = ? AND predicate = ? AND object_literal = ?
+                  AND object_entity_id IS ? AND epistemic_status = ? AND valid_from IS ? AND valid_until IS ?
+                LIMIT 1;
                 """,
-                (
-                    claim_id, workspace_id, subject_entity_id, predicate,
-                    object_entity_id, object_literal, epistemic_status,
-                    b, d, u, a, proj_prob, ief_edge_weight, attr_json,
-                    valid_from, valid_until, now, now,
-                ),
-            )
-            # Link evidence
+                (workspace_id, subject_entity_id, predicate, object_literal, object_entity_id,
+                 epistemic_status, valid_from, valid_until),
+            ).fetchone()
+            if repeated:
+                claim_id = repeated["id"]
+                conn.execute("UPDATE claims SET last_observed_at = ? WHERE id = ?;", (now, claim_id))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO claims (
+                        id, workspace_id, subject_entity_id, predicate,
+                        object_entity_id, object_literal, epistemic_status,
+                        sl_belief, sl_disbelief, sl_uncertainty, sl_base_rate,
+                        projected_probability, ief_edge_weight, attributes_json,
+                        valid_from, valid_until, first_observed_at, last_observed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        claim_id, workspace_id, subject_entity_id, predicate,
+                        object_entity_id, object_literal, epistemic_status,
+                        b, d, u, a, proj_prob, ief_edge_weight, attr_json,
+                        valid_from, valid_until, now, now,
+                    ),
+                )
+            for evid in evidence_ids or []:
+                conn.execute(
+                    "INSERT OR IGNORE INTO claim_evidence (claim_id, evidence_id, stance) VALUES (?, ?, 'SUPPORTS');",
+                    (claim_id, evid),
+                )
             if evidence_ids:
-                for evid in evidence_ids:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO claim_evidence (claim_id, evidence_id, stance) VALUES (?, ?, 'SUPPORTS');",
-                        (claim_id, evid),
-                    )
+                self._recount_sources(conn, filter(None, (subject_entity_id, object_entity_id)))
 
         return self.get_claim(claim_id)
+
+    @staticmethod
+    def _recount_sources(conn: sqlite3.Connection, entity_ids: Any) -> None:
+        """Counts the separate upstream sources behind an entity. Two lookups at one source count once."""
+        for entity_id in entity_ids:
+            conn.execute(
+                """
+                UPDATE entities SET independent_source_count = MAX(1, (
+                    SELECT COUNT(DISTINCT e.upstream_lineage_family)
+                    FROM claims c
+                    JOIN claim_evidence ce ON ce.claim_id = c.id
+                    JOIN evidence_artifacts e ON e.id = ce.evidence_id
+                    WHERE c.workspace_id = entities.workspace_id
+                      AND (c.subject_entity_id = entities.id OR c.object_entity_id = entities.id)
+                )) WHERE id = ?;
+                """,
+                (entity_id,),
+            )
 
     def get_claim(self, claim_id: str) -> Optional[Dict[str, Any]]:
         with self.get_connection() as conn:
@@ -1489,59 +1526,72 @@ class DatabaseManager:
         bbox: Optional[Tuple[float, float, float, float]] = None,
         limit: int = 2000,
         latest_only: bool = False,
+        entity_id: Optional[str] = None,
+        include_sample: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Returns position reports, newest first. `latest_only` keeps one row per asset."""
-        query = "SELECT * FROM geo_tracks WHERE 1=1"
+        """Returns position reports, newest first. `latest_only` keeps one row per asset.
+
+        `bbox` is (min_lon, min_lat, max_lon, max_lat) and may cross the antimeridian (min_lon > max_lon).
+        """
+        # Without an upper time limit the newest rows are already known. A replay has to look them up.
+        from_latest = latest_only and not until_iso
+        source = "geo_latest l JOIN geo_tracks t ON t.track_id = l.track_id" if from_latest else "geo_tracks t"
+        time_column = "l.observed_at" if from_latest else "t.observed_at"
+        where: List[str] = []
         params: List[Any] = []
 
         if layer_types:
-            placeholders = ",".join("?" for _ in layer_types)
-            query += f" AND layer_type IN ({placeholders})"
+            where.append(f"{'l' if from_latest else 't'}.layer_type IN ({','.join('?' for _ in layer_types)})")
             params.extend(layer_types)
-
         if since_iso:
-            query += " AND observed_at >= ?"
+            where.append(f"{time_column} >= ?")
             params.append(since_iso)
-
         if until_iso:
-            query += " AND observed_at <= ?"
+            where.append("t.observed_at <= ?")
             params.append(until_iso)
-
+        if entity_id:
+            where.append("t.entity_id = ?")
+            params.append(entity_id)
+        if not include_sample:
+            where.append("t.telemetry_status != 'OFFLINE_BOOTSTRAP'")
         if bbox:
             min_lon, min_lat, max_lon, max_lat = bbox
-            query += " AND lat >= ? AND lat <= ? AND lon >= ? AND lon <= ?"
+            where.append("t.lat BETWEEN ? AND ?")
+            where.append("t.lon BETWEEN ? AND ?" if min_lon <= max_lon else "(t.lon >= ? OR t.lon <= ?)")
             params.extend([min_lat, max_lat, min_lon, max_lon])
 
+        query = f"SELECT t.* FROM {source}" + (f" WHERE {' AND '.join(where)}" if where else "")
         if latest_only:
+            # A real report always wins over a bundled sample of the same asset
             query = f"""
                 SELECT * FROM (
                     SELECT t.*, ROW_NUMBER() OVER (
-                        PARTITION BY COALESCE(entity_id, track_id) ORDER BY observed_at DESC
+                        PARTITION BY COALESCE(t.entity_id, t.track_id)
+                        ORDER BY t.telemetry_status = 'OFFLINE_BOOTSTRAP', t.observed_at DESC
                     ) AS recency FROM ({query}) t
                 ) WHERE recency = 1"""
         query += " ORDER BY observed_at DESC LIMIT ?"
         params.append(limit)
 
-        results = []
         with self.get_connection() as conn:
-            cur = conn.execute(query, params)
-            for row in cur.fetchall():
-                d = dict(row)
-                d["metadata"] = json.loads(d.get("metadata_json") or "{}")
-                d["is_sanctioned"] = bool(d["is_sanctioned"])
-                d["is_military"] = bool(d["is_military"])
-                d.pop("recency", None)
-                meta = d["metadata"]
-                name = next(
-                    (meta[k] for k in ("callsign_or_name", "callsign", "vessel_name", "sat_name", "title", "road_or_area", "name") if meta.get(k)),
-                    None,
-                )
-                d["callsign_or_name"] = name or d["entity_id"]
-                d["display_label"] = meta.get("display_label") or d["callsign_or_name"]
-                d["speed_kts"] = round((d["velocity_mps"] or 0.0) * 1.943844, 1)
-                d["heading"] = d["heading_deg"]
-                results.append(d)
-        return results
+            rows = [dict(r) for r in conn.execute(query, params)]
+        return [self._track_from_row(row) for row in rows]
+
+    @staticmethod
+    def _track_from_row(d: Dict[str, Any]) -> Dict[str, Any]:
+        d["metadata"] = meta = json.loads(d.get("metadata_json") or "{}")
+        d["is_sanctioned"] = bool(d["is_sanctioned"])
+        d["is_military"] = bool(d["is_military"])
+        d.pop("recency", None)
+        name = next(
+            (meta[k] for k in ("callsign_or_name", "callsign", "vessel_name", "sat_name", "title", "road_or_area", "name") if meta.get(k)),
+            None,
+        )
+        d["callsign_or_name"] = name or d["entity_id"]
+        d["display_label"] = meta.get("display_label") or d["callsign_or_name"]
+        d["speed_kts"] = round((d["velocity_mps"] or 0.0) * 1.943844, 1)
+        d["heading"] = d["heading_deg"]
+        return d
 
     def track_entity_ids(self, since_iso: str) -> Set[str]:
         """Assets with at least one position report since the given time."""
@@ -1583,7 +1633,9 @@ class DatabaseManager:
             return 0
         cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep_days)
         with self.get_connection() as conn:
-            return conn.execute("DELETE FROM geo_tracks WHERE observed_at < ?;", (cutoff.isoformat(),)).rowcount
+            removed = conn.execute("DELETE FROM geo_tracks WHERE observed_at < ?;", (cutoff.isoformat(),)).rowcount
+            conn.execute("DELETE FROM geo_latest WHERE track_id NOT IN (SELECT track_id FROM geo_tracks);")
+            return removed
 
     # =========================================================================
     # V3.0 SANCTIONS INDEX METHODS
