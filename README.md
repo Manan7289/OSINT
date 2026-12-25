@@ -42,7 +42,8 @@ Case data stays on your computer; only the lookups themselves leave it.
 - Comparison of one face against a gallery of people whose consent has been recorded.
 
 When a live feed cannot be reached, its layer falls back to bundled sample data labelled
-`OFFLINE_BOOTSTRAP` on the map and `[Sample data]` in sweep results.
+`OFFLINE_BOOTSTRAP` on the map and `[Sample data]` in sweep results. A few sample cameras are
+always listed next to the live ones, with the same label.
 
 ## Stack
 
