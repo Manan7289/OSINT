@@ -157,7 +157,7 @@ class MaritimeAdapter:
                 "sog_knots": sog,
                 "cog_deg": cog,
                 "nav_status": item.get("nav_status", "Under Way"),
-                "sanction_program": sanction_match.get("program") if sanction_match else ("IRAN-EO13846" if is_sanctioned else None),
+                "sanction_program": sanction_match.get("program") if sanction_match else None,
             },
             "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }

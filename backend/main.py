@@ -6,9 +6,9 @@ import asyncio
 import base64
 import binascii
 import datetime
+import hashlib
 import json
 import logging
-import re
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
@@ -19,6 +19,7 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from backend.ai.assistant import graphrag_assistant
 from backend.ai.search_rrf import hybrid_search_engine
+from backend.collectors.feed_client import is_offline
 from backend.collectors.orchestrator import orchestrator
 from backend.collectors.sweep_delta import parse_polygon, sweep_delta_engine
 from backend.collectors.satellite_adapter import satellite_adapter
@@ -38,6 +39,10 @@ from backend.core.entity_resolution import entity_resolution_engine
 from backend.core.graph_analytics import graph_engine
 from backend.core.http_guard import LocalApiGuard
 from backend.core.spatiotemporal import MOVING_LAYERS, current_telemetry_status, position_age_minutes, spatiotemporal_engine
+from backend.intel.pipeline import intel_pipeline
+from backend.intel.service import close_sample
+from backend.routers import assets as asset_routes, intel as intel_routes
+from backend.routers.common import fast_json, parse_bbox, parse_timestamp
 from backend.exporters import (
     export_workspace_csv,
     export_workspace_ftm,
@@ -125,6 +130,8 @@ async def run_and_publish_sweep(source: str, **kwargs: Any) -> Dict[str, Any]:
     """Runs a sweep in a worker thread, so the API keeps responding, and announces the result."""
     result = await asyncio.to_thread(sweep_delta_engine.run_sweep, **kwargs)
     await alert_engine.publish_sweep(result, source=source)
+    for alert in await asyncio.to_thread(intel_pipeline.derive_interference):
+        await intel_routes.publish_event("INTEL_ALERT", alert)
     return result
 
 
@@ -149,9 +156,11 @@ async def lifespan(app: FastAPI):
     seed_demo_workspace_if_empty()
     db.purge_expired_faces()
     sanctions_loader.load_local()
-    sweeper_task = asyncio.create_task(background_scheduled_sweeper())
+    tasks = [asyncio.create_task(background_scheduled_sweeper()), asyncio.create_task(intel_pipeline.loop(intel_routes.publish_event))]
     yield
-    sweeper_task.cancel()
+    for task in tasks:
+        task.cancel()
+    close_sample()
     await orchestrator.close()
 
 
@@ -168,11 +177,13 @@ def require_workspace_in_path(request: Request) -> None:
 app = FastAPI(
     title="LocalOSINT",
     description="Local OSINT workstation: geospatial feeds, link analysis with provenance, and consent-gated image analysis.",
-    version="3.0.0",
+    version="3.1.0",
     lifespan=lifespan,
     dependencies=[Depends(require_workspace_in_path)],
 )
-app.add_middleware(LocalApiGuard, allowed_hosts=[HOST, *ALLOWED_HOSTS], max_body_bytes=MAX_BODY_BYTES)
+app.add_middleware(LocalApiGuard, allowed_hosts=[HOST, *ALLOWED_HOSTS], max_body_bytes=MAX_BODY_BYTES, offline=lambda: is_offline(db))
+app.include_router(intel_routes.router)
+app.include_router(asset_routes.router)
 
 
 @app.exception_handler(ValueError)
@@ -189,16 +200,6 @@ Longitude = Annotated[float, Field(ge=-180, le=180)]
 UnitInterval = Annotated[float, Field(ge=0, le=1)]
 SchemaName = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
 TlpMarking = Literal["TLP:CLEAR", "TLP:GREEN", "TLP:AMBER", "TLP:AMBER+STRICT", "TLP:RED"]
-
-
-def parse_timestamp(value: str) -> datetime.datetime:
-    try:
-        # A "+" that was not URL-encoded arrives as a space
-        value = re.sub(r" (\d\d:?\d\d)$", r"+\1", value.strip()) if "T" in value else value.strip()
-        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc)
-    except (ValueError, OverflowError):
-        raise HTTPException(status_code=422, detail="Expected an ISO 8601 timestamp") from None
 
 
 def decode_base64_image(value: Any) -> bytes:
@@ -1079,6 +1080,7 @@ def track_feature(track: Dict[str, Any], status: str) -> Dict[str, Any]:
         "properties": {
             **{key: track.get(key) for key in copied},
             "telemetry_status": status,
+            "is_sample": track["telemetry_status"] == "OFFLINE_BOOTSTRAP",
             "source_network": track["metadata"].get("source_network") or "Not recorded",
         },
     }
@@ -1086,34 +1088,37 @@ def track_feature(track: Dict[str, Any], status: str) -> Dict[str, Any]:
 
 @app.get("/api/v1/geospatial/layers")
 def get_geospatial_layers(
+    request: Request,
     layers: Optional[str] = Query(None, description="Comma-separated layer types, e.g. AIRCRAFT,VESSEL,SATELLITE,EARTHQUAKE,CAMERA"),
     since: Optional[str] = Query(None),
-    limit: int = Query(5000, ge=1, le=10000),
+    limit: int = Query(5000, ge=1, le=50000),
+    bbox: Optional[str] = Query(None, description="west,south,east,north"),
+    include_sample: bool = Query(True, description="false leaves out the bundled sample records"),
 ):
-    """The latest known position of every asset."""
+    """The latest known position of every asset. Unchanged data is answered with 304."""
     sweep_delta_engine.ensure_initial_sweep()
+    names = split_layers(layers)
     tracks = db.query_geo_tracks(
-        layer_types=split_layers(layers),
+        layer_types=names,
         since_iso=parse_timestamp(since).isoformat() if since else None,
-        limit=limit,
+        bbox=parse_bbox(bbox),
+        limit=limit + 1,
         latest_only=True,
+        include_sample=include_sample,
     )
+    truncated = len(tracks) > limit
     # An aircraft or vessel that has been silent for hours is no longer where it was last seen
     tracks = [
-        t for t in tracks
+        t for t in tracks[:limit]
         if t["layer_type"] not in MOVING_LAYERS or position_age_minutes(t) <= MAX_MOVING_ASSET_AGE_MINUTES
     ]
     features = [track_feature(t, current_telemetry_status(t)) for t in tracks]
 
     # Add GPS interference zones if aircraft present
-    gps_zones = spatiotemporal_engine.compute_gps_interference_zones(tracks)
-    for z in gps_zones:
+    for z in spatiotemporal_engine.compute_gps_interference_zones(tracks):
         features.append({
             "type": "Feature",
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": z["polygon"],
-            },
+            "geometry": {"type": "Polygon", "coordinates": z["polygon"]},
             "properties": {
                 "layer_type": "GPS_JAMMING",
                 "display_label": f"GPS Interference Zone ({z['severity']})",
@@ -1124,35 +1129,46 @@ def get_geospatial_layers(
             },
         })
 
-    return {
+    newest = max((t["observed_at"] for t in tracks), default="")
+    digest = hashlib.sha256("|".join(f"{f['properties'].get('track_id')}{f['properties'].get('telemetry_status')}" for f in features).encode()).hexdigest()[:20]
+    return fast_json({
         "type": "FeatureCollection",
         "features": features,
         "count": len(features),
+        "truncated": truncated,
+        "newest_report": newest or None,
+        "sanctions_list": sanctions_loader.source,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    }
+    }, request, digest)
 
 
 @app.get("/api/v1/geospatial/replay")
 def get_geospatial_replay(
     timestamp_iso: str = Query(..., description="Target timestamp ISO"),
     window_minutes: int = Query(30, ge=1, le=1440),
+    layers: Optional[str] = Query(None),
+    limit: int = Query(5000, ge=1, le=50000),
+    include_sample: bool = Query(True),
 ):
     """Where each asset was last seen at the given time, looking back `window_minutes`."""
     target_dt = parse_timestamp(timestamp_iso)
     tracks = db.query_geo_tracks(
+        layer_types=split_layers(layers),
         since_iso=(target_dt - datetime.timedelta(minutes=window_minutes)).isoformat(),
         until_iso=target_dt.isoformat(),
-        limit=5000,
+        limit=limit + 1,
         latest_only=True,
+        include_sample=include_sample,
     )
-    features = [track_feature(t, "HISTORICAL") for t in tracks]
-    return {
+    features = [track_feature(t, "HISTORICAL") for t in tracks[:limit]]
+    return fast_json({
         "type": "FeatureCollection",
         "features": features,
         "replay_timestamp": target_dt.isoformat(),
         "window_minutes": window_minutes,
         "count": len(features),
-    }
+        "truncated": len(tracks) > limit,
+    })
 
 
 @app.get("/api/v1/geospatial/satellites")

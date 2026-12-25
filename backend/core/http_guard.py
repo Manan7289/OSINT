@@ -8,7 +8,7 @@ security headers. No CORS headers are sent, so other origins cannot read respons
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers, MutableHeaders
@@ -18,25 +18,28 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-CONTENT_SECURITY_POLICY = "; ".join([
-    "default-src 'self'",
-    "script-src 'self' https://unpkg.com",
-    "style-src 'self' 'unsafe-inline' https://unpkg.com",
-    "img-src 'self' data: blob: https:",
-    "connect-src 'self' https://unpkg.com",
-    "worker-src 'self' blob:",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'self'",
-    "frame-ancestors 'none'",
-])
+def content_security_policy(offline: bool) -> str:
+    """Only our own scripts, styles and data. Images may come from map tile and camera hosts unless offline."""
+    return "; ".join([
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob:" + ("" if offline else " https:"),
+        "connect-src 'self'",
+        "worker-src 'self' blob:",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    ])
 
 
 class LocalApiGuard:
-    def __init__(self, app: ASGIApp, allowed_hosts: Iterable[str], max_body_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, allowed_hosts: Iterable[str], max_body_bytes: int, offline: Callable[[], bool] = lambda: False) -> None:
         self.app = app
         self.allowed_hosts = LOCAL_HOSTS | {h.strip("[]").lower() for h in allowed_hosts if h}
         self.max_body_bytes = max_body_bytes
+        self.offline = offline
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -50,7 +53,8 @@ class LocalApiGuard:
                 headers["X-Frame-Options"] = "DENY"
                 headers["Referrer-Policy"] = "same-origin"
                 if not scope["path"].startswith(("/docs", "/redoc")):  # Swagger UI needs an inline script
-                    headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+                    # Only the page itself loads images, so only it needs to know whether that is allowed
+                    headers["Content-Security-Policy"] = content_security_policy(scope["path"] != "/" or self.offline())
             await send(message)
 
         refusal = self._refusal(scope["method"], Headers(scope=scope))

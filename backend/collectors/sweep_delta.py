@@ -6,7 +6,7 @@ Runs every geospatial collector and reports what changed since the previous swee
   - ESCALATED_RISK: Increased risk, emergency squawks (7500/7600/7700), or M5.5+ earthquakes.
   - ENTERED_GEOFENCE: An asset is inside a watch zone and was not at the previous sweep.
   - AIS_DARK_GAP: Vessel reappeared after >2h AIS gap with >15 km displacement.
-Computes the Global Escalation Score E_sweep in [0, 100].
+Computes the Global Escalation Score E_sweep in [0, 100] from real reports only.
 """
 
 from __future__ import annotations
@@ -219,11 +219,13 @@ class SweepDeltaEngine:
             lon = trk.get("lon")
             meta = trk.get("metadata") or {}
             layer = trk.get("layer_type", "UNKNOWN")
-            sample = "[Sample data] " if trk.get("telemetry_status") == "OFFLINE_BOOTSTRAP" else ""
+            is_sample = trk.get("telemetry_status") == "OFFLINE_BOOTSTRAP"
+            sample = "[Sample data] " if is_sample else ""
+            counts = 0 if is_sample else 1  # sample records are listed, but never raise a score or an alert
 
             # 1. SANCTION_MATCH_DETECTED
             if trk.get("is_sanctioned"):
-                sanction_count += 1
+                sanction_count += counts
                 prog = meta.get("sanction_program") or "OFAC-SDN"
                 asset_label = meta.get("vessel_name") or meta.get("callsign") or ent_id
                 deltas.append({
@@ -244,7 +246,7 @@ class SweepDeltaEngine:
             # 2. EMERGENCY SQUAWK
             squawk = trk.get("squawk")
             if squawk in ("7500", "7600", "7700"):
-                emergency_count += 1
+                emergency_count += counts
                 meaning = {"7500": "Hijack", "7600": "Radio Failure", "7700": "General Emergency"}.get(squawk, "Emergency")
                 deltas.append({
                     "delta_id": f"dlt_emg_{uuid.uuid4().hex[:10]}",
@@ -263,7 +265,7 @@ class SweepDeltaEngine:
 
             # 3. HIGH-MAGNITUDE EARTHQUAKE
             if layer == "EARTHQUAKE" and (meta.get("magnitude") or 0) >= 5.5:
-                escalated_count += 1
+                escalated_count += counts
                 deltas.append({
                     "delta_id": f"dlt_eq_{uuid.uuid4().hex[:10]}",
                     "sweep_id": sweep_id,
@@ -280,18 +282,18 @@ class SweepDeltaEngine:
                 })
 
             # 4. GEOFENCES (compared with the previous sweep below)
-            if lat is not None and lon is not None:
+            if lat is not None and lon is not None and not is_sample:
                 for gf, ring in zones:
                     if gf["monitored_layers"] and layer not in gf["monitored_layers"]:
                         continue
                     if point_in_polygon(lat, lon, ring):
-                        inside[(gf["geofence_id"], ent_id)] = {"zone": gf, "track": trk, "sample": sample}
+                        inside[(gf["geofence_id"], ent_id)] = {"zone": gf, "track": trk}
 
             # 5. NEW_ENTITY
             if prev_sweep_id and ent_id not in known_entities:
                 is_high_risk = trk.get("is_sanctioned") or trk.get("is_military") or layer in ("EARTHQUAKE", "WILDFIRE")
                 if is_high_risk:
-                    new_high_risk_count += 1
+                    new_high_risk_count += counts
                 deltas.append({
                     "delta_id": f"dlt_new_{uuid.uuid4().hex[:10]}",
                     "sweep_id": sweep_id,
@@ -311,7 +313,7 @@ class SweepDeltaEngine:
         geofence_count = len(inside)
         entered = self.db.swap_geofence_presence(set(inside))
         for key in sorted(entered):
-            gf, trk, sample = inside[key]["zone"], inside[key]["track"], inside[key]["sample"]
+            gf, trk = inside[key]["zone"], inside[key]["track"]
             meta = trk.get("metadata") or {}
             label = meta.get("vessel_name") or meta.get("callsign") or key[1]
             deltas.append({
@@ -320,7 +322,7 @@ class SweepDeltaEngine:
                 "entity_id": key[1],
                 "delta_type": "ENTERED_GEOFENCE",
                 "severity": gf.get("min_severity") or "HIGH",
-                "title": f"{sample}Geofence Intrusion: {gf['name']}",
+                "title": f"Geofence Intrusion: {gf['name']}",
                 "description": f"{trk['layer_type']} ({label}) entered watched zone '{gf['name']}'.",
                 "prev_value_json": {},
                 "curr_value_json": {"geofence_id": gf["geofence_id"], "zone_name": gf["name"]},
@@ -363,6 +365,7 @@ class SweepDeltaEngine:
             "sanction_matches_count": sanction_count,
             "geofence_alerts_count": len(entered),
             "assets_in_geofences": geofence_count,
+            "live_assets": sum(t.get("telemetry_status") != "OFFLINE_BOOTSTRAP" for t in curr_tracks),
             "uses_sample_data": any(t.get("telemetry_status") == "OFFLINE_BOOTSTRAP" for t in curr_tracks),
             "escalation_score": escalation_score,
             "summary_briefing_md": f"Sweep completed with {len(deltas)} deltas. Escalation score: {escalation_score}/100.",
