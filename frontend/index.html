@@ -11,9 +11,10 @@
 
   <!-- JS Core Dependencies -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-  <script src="https://unpkg.com/globe.gl"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.28.1/cytoscape.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://unpkg.com/globe.gl@2.46.2/dist/globe.gl.min.js" integrity="sha384-1uolMBZ25k3zJcNwCLEv49+L+m2dZudqAzsoSAJfQTzDCSBxJzrMuZ2dkp/5JKiT" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/cytoscape@3.28.1/dist/cytoscape.min.js" integrity="sha384-J7Q85oZE4GJ/e7+n2aOQsLXfDwwfnA8S2nZAL5BpFsfpCF84zQD7LroZ/dMnLgex" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
 </head>
 <body>
 
@@ -75,7 +76,7 @@
 
       <!-- SitRep Briefing Button -->
       <button id="btn-open-briefing" class="action-btn">
-        <span>🤖</span> SitRep Briefing
+        SitRep Briefing
       </button>
 
       <!-- Case Selector -->
@@ -137,7 +138,7 @@
           </label>
           <div class="layer-stats">
             <span id="count-aircraft" class="font-mono">0</span>
-            <span class="badge-telemetry live">LIVE</span>
+            <span class="badge-telemetry bootstrap">--</span>
           </div>
         </div>
 
@@ -150,7 +151,7 @@
           </label>
           <div class="layer-stats">
             <span id="count-military" class="font-mono">0</span>
-            <span class="badge-telemetry live">LIVE</span>
+            <span class="badge-telemetry bootstrap">--</span>
           </div>
         </div>
 
@@ -163,7 +164,7 @@
           </label>
           <div class="layer-stats">
             <span id="count-vessels" class="font-mono">0</span>
-            <span class="badge-telemetry live">LIVE</span>
+            <span class="badge-telemetry bootstrap">--</span>
           </div>
         </div>
 
@@ -202,7 +203,7 @@
           </label>
           <div class="layer-stats">
             <span id="count-quakes" class="font-mono">0</span>
-            <span class="badge-telemetry live">LIVE</span>
+            <span class="badge-telemetry bootstrap">--</span>
           </div>
         </div>
 
@@ -228,7 +229,7 @@
           </label>
           <div class="layer-stats">
             <span id="count-cameras" class="font-mono">0</span>
-            <span class="badge-telemetry live">CAM</span>
+            <span class="badge-telemetry bootstrap">--</span>
           </div>
         </div>
       </div>
@@ -392,7 +393,7 @@
       <div class="timeline-info-row">
         <span>4D SPATIOTEMPORAL SCRUBBER</span>
         <span id="timeline-time-display" style="color:var(--accent-cyan); font-weight:700;">2026-11-09 00:00:00 UTC</span>
-        <span id="timeline-status-badge" class="badge-telemetry live">LIVE TELEMETRY</span>
+        <span id="timeline-status-badge" class="badge-telemetry live">LATEST DATA</span>
       </div>
       <input type="range" id="scrubber-slider" class="scrubber-slider" min="-1440" max="0" value="0">
     </div>
@@ -427,7 +428,7 @@
           <input type="file" id="visual-file-input" accept="image/*" style="display:none;">
           <div style="font-size:24px; margin-bottom:8px;">📁</div>
           <strong>Drop an intelligence photograph here, or click to browse</strong>
-          <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">Supports JPEG, PNG, WebP with EXIF, GPS & C2PA manifest extraction</div>
+          <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">Supports JPEG, PNG, WebP with EXIF and GPS extraction and C2PA marker detection</div>
         </div>
 
         <!-- Webcam Snapshot Button -->
@@ -469,7 +470,7 @@
           <!-- Consent-Gated Biometric Verification Accordion -->
           <div style="background:rgba(0,0,0,0.4); border:1px solid var(--border-hud); border-radius:4px; padding:12px; margin-top:12px;">
             <strong style="color:var(--accent-cyan);">Consent-Gated Biometric Verification & Enrollment</strong>
-            <p style="font-size:11px; color:var(--text-muted); margin:4px 0 10px 0;">1:N SFace cosine matching strictly requires documented legal consent and Laplacian quality gate passage ($\sigma_L^2 \ge 40.0$).</p>
+            <p style="font-size:11px; color:var(--text-muted); margin:4px 0 10px 0;">1:N SFace cosine matching strictly requires documented legal consent and Laplacian quality gate passage (minimum 40).</p>
 
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px;">
               <!-- Verification Form -->
@@ -521,7 +522,7 @@
   <div id="modal-briefing" class="modal-overlay hidden">
     <div class="modal-window">
       <div class="modal-header">
-        <span>🤖 Crucix AI Intelligence Briefing (Grounded SitRep)</span>
+        <span>Sweep Briefing (generated from stored sweep data)</span>
         <button class="modal-close" id="btn-close-briefing">✕</button>
       </div>
       <div class="modal-body">
@@ -562,6 +563,7 @@
   <div id="toast-container" class="toast-container"></div>
 
   <!-- SCRIPT BOOTSTRAP -->
+  <script src="/assets/html.js"></script>
   <script src="/assets/globe_map.js"></script>
   <script src="/assets/timeline_4d.js"></script>
   <script src="/assets/sweep_delta_hud.js"></script>

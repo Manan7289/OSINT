@@ -1,11 +1,11 @@
-# scripts/install.ps1 - PowerShell Automated Installer for LocalOSINT v2.0
+# scripts/install.ps1 - PowerShell Automated Installer for LocalOSINT v3.0
 [CmdletBinding()]
 param()
 
 $ErrorActionPreference = "Stop"
 
 Write-Host "===============================================================================" -ForegroundColor Cyan
-Write-Host "LocalOSINT v2.0 -- PowerShell Automated Installer for Windows 11" -ForegroundColor Cyan
+Write-Host "LocalOSINT v3.0 -- PowerShell Automated Installer for Windows 11" -ForegroundColor Cyan
 Write-Host "===============================================================================" -ForegroundColor Cyan
 
 # 1. Verify Python
@@ -41,12 +41,9 @@ if (-not (Test-Path ".env")) {
         Copy-Item ".env.example" ".env"
     } else {
         @"
-HOST=127.0.0.1
-PORT=8000
-OPSEC_MODE=STANDARD
+LOCALOSINT_HOST=127.0.0.1
+LOCALOSINT_PORT=8000
 OFFLINE_MODE=false
-AI_PROVIDER=local_graphrag
-LOG_LEVEL=INFO
 "@ | Out-File -FilePath ".env" -Encoding utf8
     }
     Write-Host "[OK] .env configuration file created." -ForegroundColor Green

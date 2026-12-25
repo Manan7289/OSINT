@@ -128,7 +128,7 @@ class VisualStudioEngine {
 
   renderAnalysisResult(data) {
     const statusEl = document.getElementById('visual-analysis-status');
-    if (statusEl) statusEl.textContent = 'Analysis complete.';
+    if (statusEl) statusEl.textContent = data.vision?.redaction_warning || 'Analysis complete.';
 
     const previewContainer = document.getElementById('visual-preview-container');
     if (previewContainer) previewContainer.classList.remove('hidden');
@@ -161,30 +161,30 @@ class VisualStudioEngine {
     // Forensics table
     const tableBody = document.getElementById('forensics-table-body');
     if (tableBody) {
-      const gps = f.gps || {};
+      const [gpsLat, gpsLon] = f.gps_coordinates || [];
       const exif = f.exif || {};
       tableBody.innerHTML = `
-        <tr><td>Filename</td><td>${data.filename}</td></tr>
-        <tr><td>SHA-256</td><td style="word-break:break-all;"><code>${f.sha256_hash ? f.sha256_hash.substring(0, 24) : 'N/A'}...</code></td></tr>
-        <tr><td>pHash (64-bit DCT)</td><td><code>${f.phash_64 || '0000000000000000'}</code></td></tr>
-        <tr><td>Camera Model</td><td>${exif.Model || exif.Make || 'Not Present'}</td></tr>
-        <tr><td>DateTime Original</td><td>${exif.DateTimeOriginal || 'Not Present'}</td></tr>
-        <tr><td>C2PA JUMBF Manifest</td><td>${f.c2pa?.present ? '✓ Valid Provenance Manifest' : 'None Detected'}</td></tr>
+        <tr><td>Filename</td><td>${esc(data.filename)}</td></tr>
+        <tr><td>SHA-256</td><td style="word-break:break-all;"><code>${esc((f.sha256_hash || 'N/A').substring(0, 24))}...</code></td></tr>
+        <tr><td>pHash (64-bit DCT)</td><td><code>${esc(f.phash_64 || 'N/A')}</code></td></tr>
+        <tr><td>Camera Model</td><td>${esc(exif.Model || exif.Make || 'Not Present')}</td></tr>
+        <tr><td>DateTime Original</td><td>${esc(exif.DateTimeOriginal || 'Not Present')}</td></tr>
+        <tr><td>C2PA Marker</td><td>${f.c2pa?.c2pa_manifest_detected ? 'Found (signature not checked)' : 'None Detected'}</td></tr>
         <tr>
           <td>GPS Coordinates</td>
           <td>
-            ${gps.lat != null && gps.lon != null 
-              ? `${gps.lat.toFixed(5)}°, ${gps.lon.toFixed(5)}° <button id="btn-fly-exif-gps" class="btn btn-sm btn-outline" style="margin-left:6px;">Fly to Location</button>` 
+            ${gpsLat != null && gpsLon != null 
+              ? `${gpsLat.toFixed(5)}°, ${gpsLon.toFixed(5)}° <button id="btn-fly-exif-gps" class="btn btn-sm btn-outline" style="margin-left:6px;">Fly to Location</button>` 
               : 'No GPS EXIF Tags'}
           </td>
         </tr>
       `;
 
       const btnFlyGps = document.getElementById('btn-fly-exif-gps');
-      if (btnFlyGps && gps.lat != null && gps.lon != null) {
+      if (btnFlyGps && gpsLat != null && gpsLon != null) {
         btnFlyGps.addEventListener('click', () => {
           if (window.globeMap) {
-            window.globeMap.flyToCoords(gps.lat, gps.lon, 14);
+            window.globeMap.flyToCoords(gpsLat, gpsLon, 14);
             const modal = document.getElementById('modal-visual-studio');
             if (modal) modal.classList.add('hidden');
           }
@@ -240,7 +240,7 @@ class VisualStudioEngine {
           }
 
           const out = await res.json();
-          alert(`Subject '${out.subject_name}' enrolled successfully into Gallery (Expires in 90 days).`);
+          alert(`Subject '${out.subject_name}' enrolled successfully into Gallery (expires ${out.expires_at.substring(0, 10)}).`);
           await this.fetchAndRenderGallery();
         } catch (e) {
           alert(`Enrollment rejected: ${e.message}`);
@@ -297,16 +297,16 @@ class VisualStudioEngine {
               outContainer.innerHTML = `
                 <div style="background:rgba(16,185,129,0.15); border:1px solid #10B981; padding:10px; border-radius:4px; color:#6EE7B7;">
                   <strong>✓ MATCH CONFIRMED</strong><br>
-                  Subject: <strong>${data.subject_name}</strong><br>
+                  Subject: <strong>${esc(data.subject_name)}</strong><br>
                   Cosine Similarity: <strong>${(data.similarity_score || 0).toFixed(4)}</strong> (Threshold: ${data.match_threshold})<br>
-                  Audit Ref: <code>${data.audit_log_id}</code>
+                  Audit Ref: <code>${esc(data.audit_log_id)}</code>
                 </div>
               `;
             } else {
               outContainer.innerHTML = `
                 <div style="background:rgba(245,158,11,0.15); border:1px solid #F59E0B; padding:10px; border-radius:4px; color:#FCD34D;">
                   <strong>NO MATCH FOUND</strong><br>
-                  Closest similarity: ${(data.best_similarity || 0).toFixed(4)} below match threshold ${data.match_threshold}.
+                  ${data.best_similarity == null ? 'The gallery is empty.' : `Closest similarity: ${data.best_similarity.toFixed(4)}, below the match threshold ${data.match_threshold}.`}
                 </div>
               `;
             }
@@ -316,7 +316,7 @@ class VisualStudioEngine {
             outContainer.innerHTML = `
               <div style="background:rgba(239,68,68,0.15); border:1px solid #EF4444; padding:10px; border-radius:4px; color:#FCA5A5;">
                 <strong>MATCHING BLOCKED</strong><br>
-                ${e.message}
+                ${esc(e.message)}
               </div>
             `;
           }
@@ -392,26 +392,21 @@ class VisualStudioEngine {
         const card = document.createElement('div');
         card.className = 'gallery-subject-card';
         
-        let daysLeft = 90;
-        if (sub.enrolled_at) {
-          const enrolledDate = new Date(sub.enrolled_at);
-          const diffDays = Math.max(0, 90 - Math.floor((Date.now() - enrolledDate.getTime()) / (1000 * 60 * 60 * 24)));
-          daysLeft = diffDays;
-        }
+        const daysLeft = Math.max(0, Math.ceil((new Date(sub.expires_at) - Date.now()) / (1000 * 60 * 60 * 24)));
 
         card.innerHTML = `
           <div class="gallery-card-header">
             <div>
-              <strong style="color:var(--text-main); font-size:12px;">${sub.subject_name || 'Authorized Subject'}</strong>
-              <div style="font-size:10px; color:var(--text-muted);">${sub.consent_purpose || 'General OSINT Verification'}</div>
+              <strong style="color:var(--text-main); font-size:12px;">${esc(sub.subject_name)}</strong>
+              <div style="font-size:10px; color:var(--text-muted);">${esc(sub.consent_purpose)}</div>
             </div>
-            <button class="btn-revoke-consent" data-id="${sub.gallery_id}" title="Revoke biometric enrollment">Revoke</button>
+            <button class="btn-revoke-consent" data-id="${esc(sub.gallery_id)}" title="Revoke biometric enrollment">Revoke</button>
           </div>
           <div class="gallery-card-body">
-            <span>Enrolled: <strong>${(sub.enrolled_at || '').substring(0, 10)}</strong></span>
+            <span>Enrolled: <strong>${esc((sub.enrolled_at || '').substring(0, 10))}</strong></span>
             <span>Retention: <strong style="color:${daysLeft < 15 ? '#EF4444' : '#10B981'};">${daysLeft} days left</strong></span>
             <div style="font-size:9px; color:var(--text-dim); word-break:break-all; margin-top:2px;">
-              ID: <code>${sub.gallery_id ? sub.gallery_id.substring(0, 18) : ''}...</code>
+              ID: <code>${esc(sub.gallery_id)}</code>
             </div>
           </div>
         `;

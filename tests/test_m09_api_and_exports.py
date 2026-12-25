@@ -123,7 +123,7 @@ def test_multi_format_exporters(client):
     assert stix_data["type"] == "bundle"
     assert "objects" in stix_data
     types = {obj["type"] for obj in stix_data["objects"]}
-    assert "infrastructure" in types or "ipv4-addr" in types or "identity" in types
+    assert types & {"domain-name", "ipv4-addr", "identity"}
 
     # 4. FollowTheMoney JSONL Export
     ftm_resp = client.get(f"/api/workspaces/{ws_id}/export?format=ftm")

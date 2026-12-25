@@ -1,6 +1,6 @@
-"""backend/nlp/extractor.py - Defanging, Regex/Aho-Corasick IOC Extraction, Shannon Entropy, SimHash-64 & Tier-2 NER.
+"""backend/nlp/extractor.py - Defanging, Regex IOC Extraction, Shannon Entropy & SimHash-64.
 
-M04: Two-Tier Hybrid NLP Extractor (Defang/Regex + ONNX GLiNER) & File Forensics.
+Rule-based only: there is no trained language model in this module.
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Set, Tuple
 
 # Precompiled Regex Patterns for High-Performance Extraction
 PATTERNS = {
@@ -157,7 +157,7 @@ def compute_simhash_64(text: str) -> str:
 
 
 class HybridExtractor:
-    """Two-tier extractor: Tier-1 Regex/Defang + Tier-2 Rule-based/GLiNER NLP."""
+    """Extracts technical indicators from text with regular expressions after refanging it."""
 
     def __init__(self) -> None:
         pass

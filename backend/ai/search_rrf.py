@@ -1,28 +1,26 @@
 """backend/ai/search_rrf.py - SQLite FTS5 BM25 + INT8 Vectors + Reciprocal Rank Fusion.
 
-M08: Hybrid RRF Search (FTS5 BM25 + INT8 Vectors) & GraphRAG Citation Validator.
+The vectors are hashed words and character trigrams, not output of a language model. They
+find partial and misspelled names that BM25 misses, but they do not capture meaning.
 """
 
 from __future__ import annotations
 
+import datetime
 import hashlib
-import json
-import math
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
 from backend.core.database import DatabaseManager, db
 
 EMBEDDING_DIM = 384
+MIN_VECTOR_SIMILARITY = 0.2  # below this, matches are mostly hash collisions
 
 
 def text_to_embedding(text: str, dim: int = EMBEDDING_DIM) -> np.ndarray:
-    """Generates a deterministic L2-normalized 384-dimensional dense semantic vector.
-    
-    Uses multi-hash feature shingling with seeded random projections for pure-CPU execution.
-    """
+    """Hashes words, word pairs and character trigrams into an L2-normalised vector."""
     if not text or not text.strip():
         return np.zeros(dim, dtype=np.float32)
 
@@ -31,8 +29,8 @@ def text_to_embedding(text: str, dim: int = EMBEDDING_DIM) -> np.ndarray:
     if not tokens:
         return np.zeros(dim, dtype=np.float32)
 
-    # Shingles & word tokens
     features = tokens + [f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1)]
+    features += [f"#{t[i:i+3]}" for t in tokens for i in range(len(t) - 2)]
 
     for feat in features:
         h = int(hashlib.md5(feat.encode("utf-8")).hexdigest()[:16], 16)
@@ -108,33 +106,48 @@ def reciprocal_rank_fusion(
 
 
 class HybridRRFSearchEngine:
-    """Sub-15ms Hybrid Search fusing SQLite FTS5 BM25 with INT8 Vector Cosine Similarity."""
+    """Fuses SQLite FTS5 BM25 with INT8 vector cosine similarity."""
 
     def __init__(self, database: DatabaseManager = db) -> None:
         self.db = database
 
-    def index_record_vector(
-        self,
-        workspace_id: str,
-        record_id: str,
-        record_kind: str,
-        text_content: str,
-    ) -> None:
-        """Indexes an entity or evidence text into vector_embeddings with INT8 quantization."""
+    def refresh_vectors(self, workspace_id: str) -> int:
+        """Embeds new and changed records and drops vectors of deleted ones. Returns the number embedded."""
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        vec = text_to_embedding(text_content)
-        blob, scale = quantize_to_int8(vec)
-        text_hash = hashlib.sha256(text_content.encode("utf-8")).hexdigest()
-
         with self.db.get_connection() as conn:
-            conn.execute(
+            known = {
+                r["record_id"]: r["text_hash"]
+                for r in conn.execute(
+                    "SELECT record_id, text_hash FROM vector_embeddings WHERE workspace_id = ?;", (workspace_id,)
+                )
+            }
+            records = conn.execute(
+                """
+                SELECT id, 'ENTITY' AS kind, display_label || ' ' || canonical_value || ' ' || aliases_json AS text
+                FROM entities WHERE workspace_id = :ws
+                UNION ALL
+                SELECT id, 'EVIDENCE', title || ' ' || summary_text || ' ' || source_name
+                FROM evidence_artifacts WHERE workspace_id = :ws;
+                """,
+                {"ws": workspace_id},
+            ).fetchall()
+            rows = []
+            for r in records:
+                text = r["text"] or ""
+                text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if known.pop(r["id"], None) != text_hash:
+                    blob, scale = quantize_to_int8(text_to_embedding(text))
+                    rows.append((r["id"], workspace_id, r["kind"], text_hash, blob, scale, now))
+            conn.executemany("DELETE FROM vector_embeddings WHERE record_id = ?;", [(rid,) for rid in known])
+            conn.executemany(
                 """
                 INSERT OR REPLACE INTO vector_embeddings (
                     record_id, workspace_id, record_kind, text_hash, vector_int8_blob, scale_factor, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?);
                 """,
-                (record_id, workspace_id, record_kind, text_hash, blob, scale, now),
+                rows,
             )
+        return len(rows)
 
     def search_vectors(
         self, workspace_id: str, query_text: str, limit: int = 50
@@ -145,6 +158,7 @@ class HybridRRFSearchEngine:
         if query_norm <= 1e-6:
             return []
 
+        self.refresh_vectors(workspace_id)
         rows: List[Dict[str, Any]] = []
         with self.db.get_connection() as conn:
             cur = conn.execute(
@@ -161,6 +175,8 @@ class HybridRRFSearchEngine:
                 else:
                     sim = 0.0
 
+                if sim < MIN_VECTOR_SIMILARITY:
+                    continue
                 rows.append({
                     "record_id": r["record_id"],
                     "record_kind": r["record_kind"],
@@ -193,7 +209,7 @@ class HybridRRFSearchEngine:
         mode: str = "hybrid_rrf",
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        """Executes hybrid retrieval: BM25, semantic vector, or fused RRF."""
+        """Runs BM25 ("bm25"), vector ("semantic") or fused ("hybrid_rrf") retrieval."""
         if mode == "bm25":
             return self.db.search_fts(workspace_id, query, limit=limit)
 

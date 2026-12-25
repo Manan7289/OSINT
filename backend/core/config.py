@@ -6,6 +6,7 @@ M01: Security Vault, Rate Limiter, Circuit Breaker & OPSEC Guard.
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import threading
 import time
@@ -16,6 +17,33 @@ from cryptography.fernet import Fernet, InvalidToken
 
 # Base paths
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+
+
+def load_dotenv(path: Path) -> None:
+    """Loads KEY=VALUE lines from a .env file. Variables already set in the shell win."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if name.strip() and value:
+            os.environ.setdefault(name.strip(), value)
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    return os.environ.get(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
+
+
+if not env_flag("LOCALOSINT_SKIP_DOTENV"):
+    load_dotenv(BASE_DIR / ".env")
+
 DATA_DIR = Path(os.environ.get("LOCALOSINT_DATA_DIR", BASE_DIR / "data")).resolve()
 FRONTEND_DIR = (BASE_DIR / "frontend").resolve()
 DB_PATH = Path(os.environ.get("LOCALOSINT_DB_PATH", DATA_DIR / "localosint.db")).resolve()
@@ -24,9 +52,14 @@ DB_PATH = Path(os.environ.get("LOCALOSINT_DB_PATH", DATA_DIR / "localosint.db"))
 HOST = os.environ.get("LOCALOSINT_HOST", "127.0.0.1")
 PORT = int(os.environ.get("LOCALOSINT_PORT", "8000"))
 
-# AI / Ollama settings
-OLLAMA_URL = os.environ.get("LOCALOSINT_OLLAMA_URL", "http://127.0.0.1:11434")
-OLLAMA_MODEL = os.environ.get("LOCALOSINT_OLLAMA_MODEL", "llama3.1:8b")
+# Extra Host header values to accept, comma separated (loopback names are always accepted)
+ALLOWED_HOSTS = [h.strip() for h in os.environ.get("LOCALOSINT_ALLOWED_HOSTS", "").split(",") if h.strip()]
+
+# Hard switch that disables every outbound request
+OFFLINE_MODE = env_flag("OFFLINE_MODE")
+
+# Days of position history to keep in geo_tracks (0 keeps everything)
+TRACK_RETENTION_DAYS = int(os.environ.get("LOCALOSINT_TRACK_RETENTION_DAYS", "0"))
 
 # Ensure data directory exists
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -40,39 +73,39 @@ class CryptoVault:
         self._key = self._load_or_create_key(explicit_key)
         self._fernet = Fernet(self._key)
 
-    def _load_or_create_key(self, explicit_key: str | None) -> bytes:
-        if explicit_key:
-            raw = explicit_key.encode("utf-8")
-            if len(raw) == 44:
-                return raw
-            # Derive 32-byte urlsafe base64 key from arbitrary secret
-            import hashlib
-            digest = hashlib.sha256(raw).digest()
-            return base64.urlsafe_b64encode(digest)
+    @staticmethod
+    def _key_from_secret(secret: str) -> bytes:
+        """Uses the secret directly if it is a valid Fernet key, otherwise derives one from it."""
+        raw = secret.encode("utf-8")
+        try:
+            Fernet(raw)
+            return raw
+        except ValueError:
+            return base64.urlsafe_b64encode(hashlib.sha256(raw).digest())
 
-        env_key = os.environ.get("LOCALOSINT_SECRET_KEY")
-        if env_key:
-            raw = env_key.encode("utf-8")
-            if len(raw) == 44:
-                return raw
-            import hashlib
-            digest = hashlib.sha256(raw).digest()
-            return base64.urlsafe_b64encode(digest)
+    def _load_or_create_key(self, explicit_key: str | None) -> bytes:
+        secret = explicit_key or os.environ.get("LOCALOSINT_SECRET_KEY")
+        if secret:
+            return self._key_from_secret(secret)
 
         if self.key_path.exists():
             key_bytes = self.key_path.read_bytes().strip()
-            if len(key_bytes) == 44:
-                return key_bytes
+            try:
+                Fernet(key_bytes)
+            except ValueError:
+                # Replacing the file would make every stored API key unrecoverable.
+                raise RuntimeError(
+                    f"Vault key file {self.key_path} is not a valid Fernet key. "
+                    "Restore it from a backup, or delete it to start with an empty vault."
+                ) from None
+            return key_bytes
 
-        # Generate new key
         new_key = Fernet.generate_key()
         self.key_path.parent.mkdir(parents=True, exist_ok=True)
-        self.key_path.write_bytes(new_key)
-        try:
-            # Set restrictive permissions where supported
-            os.chmod(self.key_path, 0o600)
-        except Exception:
-            pass
+        # Create with 0600 from the start so the key is never briefly world-readable.
+        fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(new_key)
         return new_key
 
     def encrypt(self, plaintext: str) -> str:
@@ -87,7 +120,7 @@ class CryptoVault:
             return ""
         try:
             return self._fernet.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
-        except (InvalidToken, Exception):
+        except (InvalidToken, ValueError):
             return ""
 
     @staticmethod
@@ -95,7 +128,7 @@ class CryptoVault:
         """Masks an API key for safe display (e.g. shod****3210)."""
         if not key:
             return ""
-        if len(key) <= 8:
+        if len(key) < 16:
             return "****"
         prefix = key[:4]
         suffix = key[-4:]

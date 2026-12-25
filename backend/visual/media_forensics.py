@@ -1,6 +1,6 @@
 """backend/visual/media_forensics.py - EXIF/GPS/C2PA Forensics & 64-Bit Perceptual Hashing.
 
-Extracts forensic metadata (EXIF tags, GPS coordinates, camera model, C2PA JUMBF manifests)
+Extracts forensic metadata (EXIF tags, GPS coordinates, camera model, C2PA markers)
 and computes 64-bit DCT perceptual hash (pHash), difference hash (dHash), and average hash (aHash)
 for near-duplicate and re-compression detection using Hamming distance.
 """
@@ -10,12 +10,13 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import imagehash
 from PIL import ExifTags, Image
 
 from backend.core.database import DatabaseManager, db
+from backend.visual.vision_engine import decode_image
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ class MediaForensicsEngine:
         sha256 = hashlib.sha256(image_bytes).hexdigest()
         file_size = len(image_bytes)
 
+        decode_image(image_bytes)  # rejects unreadable and oversized files with a ValueError
         img = Image.open(io.BytesIO(image_bytes))
         width, height = img.size
 
@@ -62,12 +64,11 @@ class MediaForensicsEngine:
         dhash_hex = str(imagehash.dhash(img))
         ahash_hex = str(imagehash.average_hash(img))
 
-        # Check for C2PA JUMBF container signature
-        # C2PA embeds boxes with 'c2pa' or 'jumb' fourcc markers
-        has_c2pa = b"c2pa" in image_bytes or b"jumb" in image_bytes
+        # Looks for the C2PA markers only. The manifest and its signature are not validated.
+        has_c2pa = b"c2pa" in image_bytes and b"jumb" in image_bytes
         c2pa_meta = {
             "c2pa_manifest_detected": has_c2pa,
-            "provenance_standard": "Content Authenticity Initiative (C2PA v1.3)" if has_c2pa else None,
+            "signature_validated": False,
         }
 
         # Parse EXIF & GPS
@@ -81,6 +82,11 @@ class MediaForensicsEngine:
                 if isinstance(val, (bytes, bytearray)):
                     continue
                 exif_meta[tag_name] = str(val)
+
+            # DateTimeOriginal, lens and exposure live in the Exif sub-directory
+            for tag_id, val in raw_exif.get_ifd(ExifTags.IFD.Exif).items():
+                if not isinstance(val, (bytes, bytearray)):
+                    exif_meta[ExifTags.TAGS.get(tag_id, str(tag_id))] = str(val)
 
             # Check IFD GPSInfo
             try:
@@ -121,7 +127,10 @@ class MediaForensicsEngine:
             "exif": exif_meta,
             "c2pa": c2pa_meta,
             "similar_assets_count": len(similar_assets),
-            "similar_assets": similar_assets[:10],
+            "similar_assets": [
+                {k: a[k] for k in ("asset_id", "filename", "sha256_hash", "phash_64", "created_at", "hamming_distance", "similarity_score")}
+                for a in similar_assets[:10]
+            ],
         }
 
     @staticmethod

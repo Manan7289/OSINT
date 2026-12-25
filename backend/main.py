@@ -1,49 +1,43 @@
-"""backend/main.py - FastAPI Application, REST/WebSocket API Routers & Static Workstation Server.
-
-M09: FastAPI REST/WebSocket Server & Multi-Format Export Engine.
-"""
+"""backend/main.py - FastAPI application: REST API, server-sent events and the web interface."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import datetime
 import json
 import logging
-import os
+import re
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from backend.ai.assistant import graphrag_assistant
 from backend.ai.search_rrf import hybrid_search_engine
 from backend.collectors.orchestrator import orchestrator
-from backend.collectors.sweep_delta import sweep_delta_engine
-from backend.collectors.aviation_adapter import aviation_adapter
-from backend.collectors.maritime_adapter import maritime_adapter
+from backend.collectors.sweep_delta import parse_polygon, sweep_delta_engine
 from backend.collectors.satellite_adapter import satellite_adapter
-from backend.collectors.natural_events_adapter import natural_events_adapter
 from backend.collectors.camera_adapter import camera_adapter
 from backend.collectors.sanctions_loader import sanctions_loader
 from backend.alerts.alert_engine import alert_engine
 from backend.visual.media_forensics import media_forensics_engine
-from backend.visual.vision_engine import vision_engine
+from backend.visual.vision_engine import SFACE_PATH, YUNET_PATH, vision_engine
 from backend.visual.consent_guard import (
     consent_guard,
     ConsentViolationError,
     QualityGateRejectionError,
 )
-from backend.core.config import FRONTEND_DIR, HOST, PORT
-from backend.core.database import db
+from backend.core.config import ALLOWED_HOSTS, FRONTEND_DIR, HOST
+from backend.core.database import ConflictError, NotFoundError, db
 from backend.core.entity_resolution import entity_resolution_engine
 from backend.core.graph_analytics import graph_engine
-from backend.core.security import HashChainedAuditLogger
-from backend.core.spatiotemporal import spatiotemporal_engine
+from backend.core.http_guard import LocalApiGuard
+from backend.core.spatiotemporal import MOVING_LAYERS, current_telemetry_status, position_age_minutes, spatiotemporal_engine
 from backend.exporters import (
     export_workspace_csv,
     export_workspace_ftm,
@@ -56,6 +50,7 @@ from backend.nlp.forensics import analyze_file
 
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB file upload limit
+MAX_BODY_BYTES = 36 * 1024 * 1024  # the same file as base64 inside JSON
 
 
 # -----------------------------------------------------------------------------
@@ -112,60 +107,127 @@ def seed_demo_workspace_if_empty() -> None:
 
 logger = logging.getLogger(__name__)
 
-# Scheduled 15-minute Crucix auto-sweeper state
+# State of the scheduled sweep, which runs every 15 minutes
 auto_sweeper_state = {
     "enabled": True,
     "interval_seconds": 900,
     "last_sweep_at": None,
+    "next_sweep_at": None,
     "sweep_count": 0,
 }
 
 
+def _in_seconds(seconds: float) -> str:
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)).isoformat()
+
+
+async def run_and_publish_sweep(source: str, **kwargs: Any) -> Dict[str, Any]:
+    """Runs a sweep in a worker thread, so the API keeps responding, and announces the result."""
+    result = await asyncio.to_thread(sweep_delta_engine.run_sweep, **kwargs)
+    await alert_engine.publish_sweep(result, source=source)
+    return result
+
+
 async def background_scheduled_sweeper():
-    """Autonomous Crucix 15-minute scheduled parallel sweep background task."""
-    await asyncio.sleep(10)
+    delay = 10
     while True:
+        auto_sweeper_state["next_sweep_at"] = _in_seconds(delay)
+        await asyncio.sleep(delay)
+        delay = auto_sweeper_state["interval_seconds"]
+        if not auto_sweeper_state["enabled"]:
+            continue
         try:
-            if auto_sweeper_state["enabled"]:
-                res = sweep_delta_engine.run_sweep()
-                auto_sweeper_state["last_sweep_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                auto_sweeper_state["sweep_count"] += 1
-                await alert_engine.broadcast_event("SWEEP_COMPLETED", {
-                    "sweep_id": res["sweep_id"],
-                    "escalation_score": res["escalation_score"],
-                    "deltas_count": len(res.get("deltas", [])),
-                    "stats": res.get("stats", {}),
-                    "source": "SCHEDULED_15M_SWEEPER",
-                })
-        except Exception as e:
-            logger.error(f"Error in background scheduled sweeper: {e}")
-        await asyncio.sleep(auto_sweeper_state["interval_seconds"])
+            await run_and_publish_sweep("SCHEDULED")
+            auto_sweeper_state["last_sweep_at"] = _in_seconds(0)
+            auto_sweeper_state["sweep_count"] += 1
+        except Exception:
+            logger.exception("Scheduled sweep failed")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     seed_demo_workspace_if_empty()
-    sanctions_loader.load_sanctions()
+    db.purge_expired_faces()
+    sanctions_loader.load_local()
     sweeper_task = asyncio.create_task(background_scheduled_sweeper())
     yield
     sweeper_task.cancel()
     await orchestrator.close()
 
 
+def require_workspace(workspace_id: str) -> None:
+    if not db.get_workspace(workspace_id):
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+
+def require_workspace_in_path(request: Request) -> None:
+    if "workspace_id" in request.path_params:
+        require_workspace(request.path_params["workspace_id"])
+
+
 app = FastAPI(
-    title="LocalOSINT v3.0 Global Intelligence Command Centre",
-    description="Next-Generation Global Intelligence Command Centre unifiying kinetic tracking, Crucix sweep-deltas, orbital propagation, and privacy-preserving visual intelligence.",
+    title="LocalOSINT",
+    description="Local OSINT workstation: geospatial feeds, link analysis with provenance, and consent-gated image analysis.",
     version="3.0.0",
     lifespan=lifespan,
+    dependencies=[Depends(require_workspace_in_path)],
 )
+app.add_middleware(LocalApiGuard, allowed_hosts=[HOST, *ALLOWED_HOSTS], max_body_bytes=MAX_BODY_BYTES)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.exception_handler(ValueError)
+async def handle_value_error(request: Request, exc: ValueError) -> JSONResponse:
+    """The storage layer raises these for missing records, conflicts and unusable input."""
+    status = 404 if isinstance(exc, NotFoundError) else 409 if isinstance(exc, ConflictError) else 400
+    logger.info("%s %s -> %s: %s", request.method, request.url.path, status, exc)
+    return JSONResponse({"detail": str(exc)}, status_code=status)
+
+
+Limit = Annotated[int, Query(ge=1, le=10000)]
+Latitude = Annotated[float, Field(ge=-90, le=90)]
+Longitude = Annotated[float, Field(ge=-180, le=180)]
+UnitInterval = Annotated[float, Field(ge=0, le=1)]
+SchemaName = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
+TlpMarking = Literal["TLP:CLEAR", "TLP:GREEN", "TLP:AMBER", "TLP:AMBER+STRICT", "TLP:RED"]
+
+
+def parse_timestamp(value: str) -> datetime.datetime:
+    try:
+        # A "+" that was not URL-encoded arrives as a space
+        value = re.sub(r" (\d\d:?\d\d)$", r"+\1", value.strip()) if "T" in value else value.strip()
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=422, detail="Expected an ISO 8601 timestamp") from None
+
+
+def decode_base64_image(value: Any) -> bytes:
+    """Accepts plain base64 or a data: URL."""
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail="Image data must be a base64 string")
+    try:
+        data = base64.b64decode("".join(value.split(",", 1)[-1].split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="Image data is not valid base64") from None
+    return check_upload_size(data)
+
+
+def check_upload_size(data: bytes) -> bytes:
+    if not data:
+        raise HTTPException(status_code=400, detail="The file is empty")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 25 MB limit")
+    return data
+
+
+async def read_upload(file: UploadFile) -> bytes:
+    return check_upload_size(await file.read(MAX_UPLOAD_BYTES + 1))
+
+
+def clean_filename(name: Any, default: str = "upload") -> str:
+    """Keeps only the last path component. The name is stored and displayed, never opened."""
+    base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return "".join(ch for ch in base if ch.isprintable())[:200] or default
 
 
 # -----------------------------------------------------------------------------
@@ -173,28 +235,35 @@ app.add_middleware(
 # -----------------------------------------------------------------------------
 
 class WorkspaceCreateRequest(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=200)
     description: str = ""
-    tlp_marking: str = "TLP:CLEAR"
-    opsec_mode: str = "STANDARD"
+    tlp_marking: TlpMarking = "TLP:CLEAR"
+    opsec_mode: Literal["STANDARD", "PASSIVE_ONLY"] = "STANDARD"
     scope_domains: List[str] = Field(default_factory=list)
-    max_pivot_depth: int = 2
-    staging_threshold: int = 50
+    max_pivot_depth: int = Field(2, ge=0, le=5)
+    staging_threshold: int = Field(50, ge=1)
     tags: List[str] = Field(default_factory=list)
 
 
 class EntityCreateRequest(BaseModel):
-    ftm_schema: str
-    raw_value: str
+    ftm_schema: SchemaName
+    raw_value: str = Field(min_length=1, max_length=4096)
     display_label: Optional[str] = None
-    is_staged: int = 0
-    risk_score: int = 0
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
+    is_staged: int = Field(0, ge=0, le=1)
+    risk_score: int = Field(0, ge=0, le=100)
+    latitude: Optional[Latitude] = None
+    longitude: Optional[Longitude] = None
     location_label: str = ""
     properties: Dict[str, Any] = Field(default_factory=dict)
     aliases: List[str] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
+
+
+class WorkspaceCollectRequest(BaseModel):
+    target: str = Field(min_length=1, max_length=2048, validation_alias=AliasChoices("target", "target_query"))
+    target_type: Optional[str] = Field("AUTO", validation_alias=AliasChoices("schema_type", "target_type"))
+    connectors: Optional[List[str]] = None
+    depth: int = Field(1, ge=0, le=5)
 
 
 class StagingPromoteRequest(BaseModel):
@@ -204,13 +273,13 @@ class StagingPromoteRequest(BaseModel):
 
 class ClaimCreateRequest(BaseModel):
     subject_entity_id: str
-    predicate: str
+    predicate: str = Field(min_length=1, max_length=200)
     object_entity_id: Optional[str] = None
     object_literal: str = ""
     epistemic_status: str = "OBSERVED_FACT"
-    sl_belief: float = 0.75
-    sl_disbelief: float = 0.00
-    sl_uncertainty: float = 0.25
+    sl_belief: UnitInterval = 0.75
+    sl_disbelief: UnitInterval = 0.00
+    sl_uncertainty: UnitInterval = 0.25
     valid_from: Optional[str] = None
     valid_until: Optional[str] = None
     evidence_ids: List[str] = Field(default_factory=list)
@@ -218,10 +287,10 @@ class ClaimCreateRequest(BaseModel):
 
 class PlaybookRunRequest(BaseModel):
     workspace_id: str
-    target_query: str
+    target_query: str = Field(min_length=1, max_length=2048)
     target_type: str = "AUTO"
     connectors: Optional[List[str]] = None
-    pivot_depth: int = 1
+    pivot_depth: int = Field(1, ge=0, le=5)
 
 
 class DocumentTextRequest(BaseModel):
@@ -231,9 +300,9 @@ class DocumentTextRequest(BaseModel):
 
 
 class MergeRequest(BaseModel):
-    primary_entity_id: str
-    duplicate_entity_id: str
-    match_probability: float = 0.95
+    primary_entity_id: str = Field(validation_alias=AliasChoices("primary_entity_id", "winner_id"))
+    duplicate_entity_id: str = Field(validation_alias=AliasChoices("duplicate_entity_id", "absorbed_id"))
+    match_probability: UnitInterval = 0.95
 
 
 class AIQueryRequest(BaseModel):
@@ -246,7 +315,7 @@ class ReportGenerateRequest(BaseModel):
     title: str
     query: str
     report_type: str = "COMPREHENSIVE"
-    tlp_marking: str = "TLP:CLEAR"
+    tlp_marking: TlpMarking = "TLP:CLEAR"
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -256,7 +325,7 @@ class SettingsUpdateRequest(BaseModel):
 class ConnectorUpdateRequest(BaseModel):
     enabled: Optional[bool] = None
     plaintext_api_key: Optional[str] = None
-    rate_limit_rpm: Optional[int] = None
+    rate_limit_rpm: Optional[int] = Field(None, ge=1, le=6000)
 
 
 # -----------------------------------------------------------------------------
@@ -269,17 +338,19 @@ class ConnectorUpdateRequest(BaseModel):
 def get_health() -> Dict[str, Any]:
     conns = db.get_connectors()
     workspaces = db.list_workspaces()
-    ready_count = sum(1 for c in conns if c["enabled"] and (not c["requires_api_key"] or c["has_api_key"]))
+    ready_count = sum(1 for c in conns if c["implemented"] and c["enabled"] and (not c["requires_api_key"] or c["has_api_key"]))
 
     return {
         "status": "healthy",
         "version": "3.0.0",
         "database_wal": True,
-        "onnx_available": True,
+        "onnx_available": YUNET_PATH.exists() and SFACE_PATH.exists(),
         "workspace_count": len(workspaces),
         "connectors_total": len(conns),
+        "connectors_implemented": sum(1 for c in conns if c["implemented"]),
         "connectors_ready": ready_count,
         "sanctions_indexed": sanctions_loader.count(),
+        "sanctions_source": sanctions_loader.source,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
@@ -292,7 +363,7 @@ def list_workspaces():
 
 
 @app.post("/api/workspaces")
-@app.get("/api/v2/workspaces")
+@app.post("/api/v2/workspaces")
 def create_workspace(req: WorkspaceCreateRequest):
     return db.create_workspace(
         name=req.name,
@@ -333,7 +404,7 @@ def list_entities(
     include_staged: bool = False,
     min_belief: Optional[float] = None,
     q: Optional[str] = None,
-    limit: int = 500,
+    limit: Limit = 500,
 ):
     return db.list_entities(
         workspace_id=workspace_id,
@@ -385,7 +456,7 @@ def list_claims(
     as_of_time: Optional[str] = None,
     subject_id: Optional[str] = None,
     object_id: Optional[str] = None,
-    limit: int = 1000,
+    limit: Limit = 1000,
 ):
     return db.list_claims(
         workspace_id=workspace_id,
@@ -420,6 +491,7 @@ def create_claim(workspace_id: str, req: ClaimCreateRequest):
 @app.post("/api/collect/playbook")
 @app.post("/api/v2/collect/workflow")
 async def run_collection_playbook(req: PlaybookRunRequest):
+    require_workspace(req.workspace_id)
     return await orchestrator.run_playbook(
         workspace_id=req.workspace_id,
         target_query=req.target_query,
@@ -432,29 +504,52 @@ async def run_collection_playbook(req: PlaybookRunRequest):
 @app.post("/api/collect/document-text")
 @app.post("/api/v2/collect/document-text")
 def collect_document_text(req: DocumentTextRequest):
-    extracted = extractor.extract_all(req.text_content)
-    # Store evidence
+    require_workspace(req.workspace_id)
+    return store_pasted_text(req.workspace_id, req.text_content, req.title)
+
+
+def store_observables(workspace_id: str, extracted: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [
+        db.upsert_entity(workspace_id=workspace_id, ftm_schema=schema, raw_value=value)
+        for schema, values in extracted.items()
+        if schema not in ("simhash_64", "DGA_Domains")
+        for value in values
+    ]
+
+
+def store_pasted_text(workspace_id: str, text: str, title: str) -> Dict[str, Any]:
+    extracted = extractor.extract_all(text)
     ev = db.add_evidence(
-        workspace_id=req.workspace_id,
+        workspace_id=workspace_id,
         connector_id="local_doc_forensics",
         upstream_lineage_family="LocalAnalyst",
         source_name="Document Text Paste",
         source_url="local://paste",
-        title=req.title,
-        summary_text=f"Extracted observables from {req.title}",
+        title=title,
+        summary_text=f"Extracted observables from {title}",
         raw_payload={"extracted": extracted},
         simhash_64=extracted.get("simhash_64", "0000000000000000"),
     )
-    # Upsert entities
-    created = []
-    for schema, values in extracted.items():
-        if schema in ("simhash_64", "DGA_Domains"):
-            continue
-        for val in values:
-            ent = db.upsert_entity(workspace_id=req.workspace_id, ftm_schema=schema, raw_value=val)
-            created.append(ent)
+    entities = store_observables(workspace_id, extracted)
+    return {"status": "EXTRACTED", "evidence_id": ev["id"], "entities": entities, "extracted": extracted}
 
-    return {"status": "EXTRACTED", "evidence_id": ev["id"], "entities": created, "extracted": extracted}
+
+def store_uploaded_file(workspace_id: str, name: Optional[str], contents: bytes) -> Dict[str, Any]:
+    filename = clean_filename(name)
+    analysis = analyze_file(filename, contents)
+    ev = db.add_evidence(
+        workspace_id=workspace_id,
+        connector_id="local_doc_forensics",
+        upstream_lineage_family="LocalFile",
+        source_name=f"File: {filename}",
+        source_url=f"local://file/{filename}",
+        title=f"Forensic Analysis of {filename}",
+        summary_text=f"Analyzed {analysis.get('file_type')} file ({len(contents)} bytes)",
+        raw_payload=analysis,
+        simhash_64=analysis.get("simhash_64", "0000000000000000"),
+    )
+    entities = store_observables(workspace_id, analysis.get("entities", {}))
+    return {"status": "ANALYZED", "filename": filename, "evidence_id": ev["id"], "analysis": analysis, "entities": entities}
 
 
 @app.post("/api/collect/document-upload")
@@ -463,32 +558,8 @@ async def collect_document_upload(
     workspace_id: str = Query(...),
     file: UploadFile = File(...),
 ):
-    contents = await file.read()
-    if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File exceeds 25 MB limit")
-    analysis = analyze_file(file.filename, contents)
-
-    ev = db.add_evidence(
-        workspace_id=workspace_id,
-        connector_id="local_doc_forensics",
-        upstream_lineage_family="LocalFile",
-        source_name=f"File: {file.filename}",
-        source_url=f"local://file/{file.filename}",
-        title=f"Forensic Analysis of {file.filename}",
-        summary_text=f"Analyzed {analysis.get('file_type')} file ({len(contents)} bytes)",
-        raw_payload=analysis,
-        simhash_64=analysis.get("simhash_64", "0000000000000000"),
-    )
-
-    created = []
-    for schema, values in analysis.get("entities", {}).items():
-        if schema in ("simhash_64", "DGA_Domains"):
-            continue
-        for val in values:
-            ent = db.upsert_entity(workspace_id=workspace_id, ftm_schema=schema, raw_value=val)
-            created.append(ent)
-
-    return {"status": "ANALYZED", "evidence_id": ev["id"], "analysis": analysis, "entities": created}
+    require_workspace(workspace_id)
+    return await asyncio.to_thread(store_uploaded_file, workspace_id, file.filename, await read_upload(file))
 
 
 # Entity Resolution
@@ -566,7 +637,7 @@ def get_timeline_bursts(workspace_id: str):
 
 @app.get("/api/workspaces/{workspace_id}/evidence")
 @app.get("/api/v2/workspaces/{workspace_id}/evidence")
-def list_evidence(workspace_id: str, limit: int = 500):
+def list_evidence(workspace_id: str, limit: Limit = 500):
     return db.list_evidence(workspace_id=workspace_id, limit=limit)
 
 
@@ -577,7 +648,7 @@ def search_workspace(
     workspace_id: str,
     q: str = Query(...),
     mode: str = "hybrid_rrf",
-    limit: int = 50,
+    limit: Limit = 50,
 ):
     return hybrid_search_engine.hybrid_search(
         workspace_id=workspace_id, query=q, mode=mode, limit=limit
@@ -587,12 +658,14 @@ def search_workspace(
 @app.post("/api/ai/query")
 @app.post("/api/v2/ai/query")
 def query_ai_assistant(req: AIQueryRequest):
+    require_workspace(req.workspace_id)
     return graphrag_assistant.compile_graphrag_report(req.workspace_id, req.query)
 
 
 @app.post("/api/reports/generate")
 @app.post("/api/v2/reports/generate")
 def generate_report(req: ReportGenerateRequest):
+    require_workspace(req.workspace_id)
     return graphrag_assistant.generate_and_save_report(
         workspace_id=req.workspace_id,
         title=req.title,
@@ -613,6 +686,8 @@ def list_reports(workspace_id: str):
 @app.get("/api/v2/workspaces/{workspace_id}/export")
 def export_workspace(workspace_id: str, format: str = Query("json")):
     fmt = format.lower().strip()
+    if fmt not in ("json", "csv", "stix", "ftm", "prov"):
+        raise HTTPException(status_code=422, detail="format must be json, csv, stix, ftm or prov")
     if fmt == "csv":
         data = export_workspace_csv(workspace_id)
         return Response(content=data, media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={workspace_id}.csv"})
@@ -654,7 +729,7 @@ def update_connector_config(connector_id: str, req: ConnectorUpdateRequest):
 
 @app.get("/api/tasks")
 @app.get("/api/v2/tasks")
-def list_tasks(workspace_id: Optional[str] = None, limit: int = 50):
+def list_tasks(workspace_id: Optional[str] = None, limit: Limit = 50):
     return db.list_tasks(workspace_id=workspace_id, limit=limit)
 
 
@@ -662,8 +737,7 @@ def list_tasks(workspace_id: Optional[str] = None, limit: int = 50):
 @app.get("/api/v2/settings")
 def get_settings():
     settings = db.get_settings()
-    audit_entries = db.get_audit_logs(limit=100)
-    is_valid, count, msg = HashChainedAuditLogger.verify_chain(audit_entries)
+    is_valid, count, msg = db.audit_log_status()
     return {
         "settings": settings,
         "audit_integrity": {
@@ -677,14 +751,24 @@ def get_settings():
 @app.put("/api/settings")
 @app.put("/api/v2/settings")
 def update_settings(req: SettingsUpdateRequest):
-    for k, v in req.settings.items():
-        db.set_setting(k, v)
+    return save_settings(req.settings)
+
+
+EDITABLE_SETTINGS = {"opsec_mode", "offline_mode", "ai_provider", "staging_threshold", "user_agent"}
+
+
+def save_settings(values: Dict[str, Any]) -> Dict[str, Any]:
+    unknown = sorted(set(values) - EDITABLE_SETTINGS)
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Unknown setting: {', '.join(unknown)}")
+    for key, value in values.items():
+        db.set_setting(key, str(value))
     return {"status": "UPDATED", "settings": db.get_settings()}
 
 
 @app.get("/api/audit-logs")
 @app.get("/api/v2/audit-logs")
-def get_audit_logs(limit: int = 100):
+def get_audit_logs(limit: Limit = 100):
     return db.get_audit_logs(limit=limit)
 
 
@@ -694,22 +778,17 @@ def get_audit_logs(limit: int = 100):
 
 @app.get("/api/workspaces/{workspace_id}/dashboard")
 def get_workspace_dashboard(workspace_id: str):
-    entities = db.list_entities(workspace_id, limit=1000)
-    claims = db.list_claims(workspace_id, limit=1000)
+    entities = db.list_entities(workspace_id, include_staged=True, limit=10000)
+    claims = db.list_claims(workspace_id, limit=10000)
     evidence = db.list_evidence(workspace_id, limit=10)
     staged = [e for e in entities if e.get("is_staged")]
     active = [e for e in entities if not e.get("is_staged")]
 
-    top_hubs = sorted(active, key=lambda x: x.get("ief_pagerank", 0.0), reverse=True)[:5]
+    by_id = {e["id"]: e for e in active}
     hubs_data = [
-        {
-            "label": h.get("display_label") or h.get("canonical_value"),
-            "canonical_value": h.get("canonical_value"),
-            "schema": h.get("ftm_schema"),
-            "pagerank": h.get("ief_pagerank", 0.0),
-            "degree": int(h.get("degree_centrality", 0)),
-        }
-        for h in top_hubs
+        {**h, "canonical_value": by_id[h["id"]]["canonical_value"]}
+        for h in graph_engine.analyze_workspace_graph(workspace_id)["top_hubs"][:5]
+        if h["id"] in by_id
     ]
 
     latest_ev = [
@@ -738,7 +817,7 @@ def get_workspace_dashboard(workspace_id: str):
 
 @app.get("/api/workspaces/{workspace_id}/staging")
 def get_staging_buffer(workspace_id: str):
-    entities = db.list_entities(workspace_id, limit=1000)
+    entities = db.list_entities(workspace_id, include_staged=True, limit=10000)
     return [e for e in entities if e.get("is_staged")]
 
 
@@ -749,54 +828,16 @@ def promote_high_risk_endpoint(workspace_id: str, threshold: int = 50):
 
 
 @app.post("/api/workspaces/{workspace_id}/forensics/paste")
-def forensics_paste(workspace_id: str, body: Dict[str, Any] = Body(...)):
-    text = body.get("text", "")
-    res = extractor.extract_all(text)
-    ev = db.add_evidence(
-        workspace_id=workspace_id,
-        connector_id="local_doc_forensics",
-        upstream_lineage_family="LocalAnalyst",
-        source_name="Document Text Paste",
-        source_url="local://paste",
-        title="Advisory Paste Analysis",
-        summary_text="Extracted observables from pasted text",
-        raw_payload={"extracted": res},
-        simhash_64=res.get("simhash_64", "0000000000000000"),
-    )
-    observables = []
-    for schema, values in res.items():
-        if schema in ("simhash_64", "DGA_Domains"):
-            continue
-        for val in values:
-            observables.append(val)
-            db.upsert_entity(workspace_id=workspace_id, ftm_schema=schema, raw_value=val)
-    return {
-        "status": "EXTRACTED",
-        "refanged_text": refang(text),
-        "observables": observables,
-        "extracted": res,
-        "evidence_id": ev["id"],
-    }
+def forensics_paste(workspace_id: str, text: str = Body(..., embed=True)):
+    stored = store_pasted_text(workspace_id, text, "Advisory Paste Analysis")
+    extracted = stored["extracted"]
+    observables = [v for k, values in extracted.items() if k not in ("simhash_64", "DGA_Domains") for v in values]
+    return {**stored, "refanged_text": refang(text), "observables": observables}
 
 
 @app.post("/api/workspaces/{workspace_id}/forensics/upload")
 async def forensics_upload(workspace_id: str, file: UploadFile = File(...)):
-    contents = await file.read()
-    if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File exceeds 25 MB limit")
-    analysis = analyze_file(file.filename, contents)
-    ev = db.add_evidence(
-        workspace_id=workspace_id,
-        connector_id="local_doc_forensics",
-        upstream_lineage_family="LocalFile",
-        source_name=f"File: {file.filename}",
-        source_url=f"local://file/{file.filename}",
-        title=f"Forensic Analysis of {file.filename}",
-        summary_text=f"Analyzed {analysis.get('file_type')} file",
-        raw_payload=analysis,
-        simhash_64=analysis.get("simhash_64", "0000000000000000"),
-    )
-    return {"status": "ANALYZED", "filename": file.filename, "evidence_id": ev["id"], "analysis": analysis}
+    return await asyncio.to_thread(store_uploaded_file, workspace_id, file.filename, await read_upload(file))
 
 
 @app.get("/api/workspaces/{workspace_id}/resolution/candidates")
@@ -832,35 +873,25 @@ def get_er_ledger(workspace_id: str):
 
 
 @app.post("/api/workspaces/{workspace_id}/resolution/merge")
-def merge_resolution_endpoint(workspace_id: str, body: Dict[str, Any] = Body(...)):
-    primary = body.get("winner_id") or body.get("primary_entity_id")
-    dup = body.get("absorbed_id") or body.get("duplicate_entity_id")
-    prob = float(body.get("match_probability", 0.95))
-    res = entity_resolution_engine.merge_entities(
-        workspace_id=workspace_id,
-        primary_entity_id=primary,
-        duplicate_entity_id=dup,
-        match_probability=prob,
-    )
-    return res
+def merge_resolution_endpoint(workspace_id: str, req: MergeRequest):
+    return merge_entities_endpoint(workspace_id, req)
 
 
 @app.post("/api/workspaces/{workspace_id}/resolution/unmerge")
-def unmerge_resolution_endpoint(workspace_id: str, body: Dict[str, Any] = Body(...)):
-    merge_id = body.get("merge_id")
+def unmerge_resolution_endpoint(workspace_id: str, merge_id: str = Body(..., embed=True)):
     return entity_resolution_engine.unmerge_entity(workspace_id=workspace_id, merge_id=merge_id)
 
 
 @app.get("/api/workspaces/{workspace_id}/graph/node/{entity_id}")
 def get_graph_node_details(workspace_id: str, entity_id: str):
     ent = db.get_entity(entity_id)
-    if not ent:
+    if not ent or ent["workspace_id"] != workspace_id:
         raise HTTPException(status_code=404, detail="Entity not found")
     adj = graph_engine.analyze_workspace_graph(workspace_id)
     predicted = []
     for link in adj.get("predicted_links", []):
-        u = link.get("u")
-        v = link.get("v")
+        u = link["source_id"]
+        v = link["target_id"]
         if u == entity_id or v == entity_id:
             other = v if u == entity_id else u
             o_ent = db.get_entity(other)
@@ -868,36 +899,34 @@ def get_graph_node_details(workspace_id: str, entity_id: str):
             predicted.append({
                 "target_id": other,
                 "target_label": o_label,
-                "score": link.get("score", 0.0),
+                "score": link["adamic_adar_score"],
             })
+    node = next((n for n in adj["nodes"] if n["id"] == entity_id), {})
     return {
         **ent,
         "belief_score": ent.get("sl_belief", 0.75),
         "disbelief_score": ent.get("sl_disbelief", 0.0),
         "uncertainty_score": ent.get("sl_uncertainty", 0.25),
-        "pagerank": ent.get("ief_pagerank", 0.0),
+        "pagerank": node.get("ief_pagerank", 0.0),
+        "degree": node.get("degree", 0),
         "predicted_missing_links": predicted[:5],
     }
 
 
 @app.post("/api/workspaces/{workspace_id}/collect")
-async def collect_endpoint(workspace_id: str, body: Dict[str, Any] = Body(...)):
-    target = body.get("target") or body.get("target_query")
-    schema = body.get("schema_type") or body.get("target_type")
-    depth = int(body.get("depth", 1))
-    connectors = body.get("connectors")
+async def collect_endpoint(workspace_id: str, req: WorkspaceCollectRequest):
     return await orchestrator.run_playbook(
         workspace_id=workspace_id,
-        target_query=target,
-        target_type=schema,
-        connectors=connectors,
-        pivot_depth=depth,
+        target_query=req.target,
+        target_type=req.target_type or "AUTO",
+        connectors=req.connectors,
+        pivot_depth=req.depth,
     )
 
 
 @app.post("/api/workspaces/{workspace_id}/ai/query")
 def ai_query_ws(workspace_id: str, body: Dict[str, Any] = Body(...)):
-    query = body.get("query", "")
+    query = str(body.get("query") or "")
     res = graphrag_assistant.compile_graphrag_report(workspace_id, query)
     res["response"] = res.get("answer_markdown", "")
     return res
@@ -925,12 +954,13 @@ def export_alias(workspace_id: str, format_type: str):
 
 
 @app.get("/api/search")
-def search_alias(q: str = Query(...), workspace_id: Optional[str] = Query(None), mode: str = "hybrid_rrf", limit: int = 50):
+def search_alias(q: str = Query(...), workspace_id: Optional[str] = Query(None), mode: str = "hybrid_rrf", limit: Limit = 50):
     if not workspace_id:
         workspaces = db.list_workspaces()
         if not workspaces:
             return {"results": []}
         workspace_id = workspaces[0]["id"]
+    require_workspace(workspace_id)
     results = hybrid_search_engine.hybrid_search(workspace_id=workspace_id, query=q, mode=mode, limit=limit)
     return {"results": results}
 
@@ -943,7 +973,8 @@ def get_vault():
             "name": c["connector_id"],
             "category": c["category"],
             "requires_key": bool(c["requires_api_key"]),
-            "masked_key": "********" if c.get("encrypted_api_key") else "",
+            "masked_key": c["masked_api_key"],
+            "implemented": c["implemented"],
             "rate_limit_rpm": c.get("rate_limit_rpm", 60),
             "circuit_breaker_status": c.get("circuit_state", "READY"),
         }
@@ -952,22 +983,20 @@ def get_vault():
 
 
 @app.post("/api/vault")
-def update_vault(body: Dict[str, Any] = Body(...)):
-    name = body.get("connector_name")
-    key = body.get("api_key")
-    db.update_connector(connector_id=name, plaintext_api_key=key)
-    return {"status": "SAVED", "connector_name": name}
+def update_vault(connector_name: str = Body(...), api_key: str = Body(..., max_length=4096)):
+    """Stores a connector's API key encrypted. An empty key deletes the stored one."""
+    if not db.update_connector(connector_id=connector_name, plaintext_api_key=api_key.strip()):
+        raise HTTPException(status_code=404, detail="Connector not found")
+    return {"status": "SAVED", "connector_name": connector_name}
 
 
 @app.post("/api/settings")
 def update_settings_post(body: Dict[str, Any] = Body(...)):
-    for k, v in body.items():
-        db.set_setting(k, str(v))
-    return {"status": "UPDATED", "settings": db.get_settings()}
+    return save_settings(body)
 
 
 # -----------------------------------------------------------------------------
-# V3.0 CRUCIX SWEEP-DELTA ENDPOINTS
+# SWEEP-DELTA ENDPOINTS
 # -----------------------------------------------------------------------------
 
 class SweepRunRequest(BaseModel):
@@ -977,33 +1006,20 @@ class SweepRunRequest(BaseModel):
 
 @app.post("/api/v1/sweeps/run")
 async def run_sweep_endpoint(req: SweepRunRequest = Body(default_factory=SweepRunRequest)):
-    bbox_tuple = tuple(req.bbox) if req.bbox and len(req.bbox) == 4 else None
-    result = sweep_delta_engine.run_sweep(
-        investigation_id=req.investigation_id,
-        bbox=bbox_tuple,
-    )
-    # Broadcast to SSE subscribers
-    await alert_engine.broadcast_event("SWEEP_COMPLETED", {
-        "sweep_id": result["sweep_id"],
-        "escalation_score": result["escalation_score"],
-        "deltas_count": len(result.get("deltas", [])),
-        "stats": result.get("stats", {}),
-    })
-    return result
+    bbox = None
+    if req.bbox is not None:
+        if len(req.bbox) != 4 or not (
+            -180 <= req.bbox[0] < req.bbox[2] <= 180 and -90 <= req.bbox[1] < req.bbox[3] <= 90
+        ):
+            raise HTTPException(status_code=422, detail="bbox must be [min_lon, min_lat, max_lon, max_lat]")
+        bbox = tuple(req.bbox)
+    return await run_and_publish_sweep("MANUAL", investigation_id=req.investigation_id, bbox=bbox)
 
 
 @app.get("/api/v1/sweeps/latest")
 def get_latest_sweep_endpoint():
-    latest = db.get_latest_sweep_run()
-    if not latest:
-        # Run an initial bootstrap sweep
-        return sweep_delta_engine.run_sweep()
-    sweep_id = latest["sweep_id"]
-    deltas = db.get_sweep_deltas(sweep_id)
-    return {
-        **latest,
-        "deltas": deltas,
-    }
+    latest = sweep_delta_engine.ensure_initial_sweep()
+    return {**latest, "deltas": db.get_sweep_deltas(latest["sweep_id"])}
 
 
 @app.get("/api/v1/sweeps/{sweep_id}/deltas")
@@ -1013,15 +1029,7 @@ def get_sweep_deltas_endpoint(sweep_id: str, severity: Optional[str] = None):
 
 @app.get("/api/v1/sweeps/latest/briefing")
 def get_latest_sweep_briefing_endpoint():
-    latest = db.get_latest_sweep_run()
-    if not latest:
-        sweep_res = sweep_delta_engine.run_sweep()
-        sweep_id = sweep_res["sweep_id"]
-    else:
-        sweep_id = latest["sweep_id"]
-
-    briefing = graphrag_assistant.generate_sweep_briefing(sweep_id)
-    return briefing
+    return graphrag_assistant.generate_sweep_briefing(sweep_delta_engine.ensure_initial_sweep()["sweep_id"])
 
 
 @app.get("/api/v1/sweeps/auto/status")
@@ -1029,8 +1037,18 @@ def get_auto_sweep_status():
     return auto_sweeper_state
 
 
+class AutoSweepRequest(BaseModel):
+    enabled: Optional[bool] = None
+
+
 @app.post("/api/v1/sweeps/auto/toggle")
-def toggle_auto_sweep(enabled: Optional[bool] = Query(None)):
+def toggle_auto_sweep(
+    enabled: Optional[bool] = Query(None),
+    body: Optional[AutoSweepRequest] = Body(None),
+):
+    """Sets the state given in the body or query, or flips it when neither is given."""
+    if body is not None and body.enabled is not None:
+        enabled = body.enabled
     if enabled is not None:
         auto_sweeper_state["enabled"] = enabled
     else:
@@ -1039,86 +1057,53 @@ def toggle_auto_sweep(enabled: Optional[bool] = Query(None)):
 
 
 # -----------------------------------------------------------------------------
-# V3.0 GEOSPATIAL & KINETIC LAYERS ENDPOINTS
+# GEOSPATIAL & KINETIC LAYERS ENDPOINTS
 # -----------------------------------------------------------------------------
+
+MAX_MOVING_ASSET_AGE_MINUTES = 6 * 60
+
+
+def split_layers(layers: Optional[str]) -> Optional[List[str]]:
+    return [name.strip().upper() for name in layers.split(",") if name.strip()] if layers else None
+
+
+def track_feature(track: Dict[str, Any], status: str) -> Dict[str, Any]:
+    """Converts a stored position report to a GeoJSON feature."""
+    copied = (
+        "track_id", "entity_id", "layer_type", "display_label", "callsign_or_name", "altitude_m", "heading",
+        "speed_kts", "velocity_mps", "is_military", "is_sanctioned", "observed_at", "metadata",
+    )
+    return {
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [track["lon"], track["lat"]]},
+        "properties": {
+            **{key: track.get(key) for key in copied},
+            "telemetry_status": status,
+            "source_network": track["metadata"].get("source_network") or "Not recorded",
+        },
+    }
+
 
 @app.get("/api/v1/geospatial/layers")
 def get_geospatial_layers(
     layers: Optional[str] = Query(None, description="Comma-separated layer types, e.g. AIRCRAFT,VESSEL,SATELLITE,EARTHQUAKE,CAMERA"),
     since: Optional[str] = Query(None),
-    limit: int = Query(5000, le=10000),
+    limit: int = Query(5000, ge=1, le=10000),
 ):
-    layer_types = [l.strip().upper() for l in layers.split(",")] if layers else None
-    tracks = db.query_geo_tracks(layer_types=layer_types, since_iso=since, limit=limit)
-
-    # If tracks is empty, trigger a quick sweep to populate
-    if not tracks:
-        sweep_delta_engine.run_sweep()
-        tracks = db.query_geo_tracks(layer_types=layer_types, since_iso=since, limit=limit)
-
-    features = []
-    for t in tracks:
-        meta = t.get("metadata", {}) or {}
-        layer = t.get("layer_type")
-
-        # Extract heading
-        heading = t.get("heading") if t.get("heading") is not None else t.get("heading_deg")
-        if heading is None:
-            heading = meta.get("heading") or meta.get("cog_deg") or 0.0
-
-        # Extract speed in knots and velocity in m/s
-        vel_mps = t.get("velocity_mps")
-        speed_kts = t.get("speed_kts")
-        if speed_kts is None and vel_mps is not None:
-            speed_kts = round(vel_mps * 1.94384, 1)
-        elif speed_kts is None:
-            speed_kts = float(meta.get("speed_kts") or meta.get("sog_knots") or 0.0)
-
-        if vel_mps is None and speed_kts is not None:
-            vel_mps = round(speed_kts * 0.514444, 2)
-
-        # Extract display label and callsign/name
-        display_label = t.get("display_label") or meta.get("callsign") or meta.get("vessel_name") or meta.get("name") or t.get("entity_id")
-        callsign_or_name = t.get("callsign_or_name") or meta.get("callsign") or meta.get("vessel_name") or meta.get("name") or t.get("entity_id")
-
-        # Source network
-        source_net = t.get("source_network") or meta.get("source_network")
-        if not source_net:
-            if layer == "AIRCRAFT":
-                source_net = "ADSB.lol (MIL)" if t.get("is_military") else "OpenSky ADS-B"
-            elif layer == "VESSEL":
-                source_net = "Digitraffic Marine AIS" if t.get("telemetry_status") == "LIVE" else "Marine AIS Bootstrap"
-            elif layer == "SATELLITE":
-                source_net = "CelesTrak SGP4"
-            else:
-                source_net = "OSINT Telemetry"
-
-        props = {
-            "track_id": t.get("track_id"),
-            "entity_id": t.get("entity_id"),
-            "layer_type": layer,
-            "display_label": display_label,
-            "callsign_or_name": callsign_or_name,
-            "altitude_m": t.get("altitude_m"),
-            "heading": float(heading),
-            "speed_kts": float(speed_kts) if speed_kts is not None else 0.0,
-            "velocity_mps": float(vel_mps) if vel_mps is not None else 0.0,
-            "telemetry_status": t.get("telemetry_status", "LIVE"),
-            "source_network": source_net,
-            "is_military": t.get("is_military"),
-            "is_sanctioned": t.get("is_sanctioned"),
-            "risk_score": t.get("risk_score"),
-            "observed_at": t.get("observed_at"),
-            "metadata": meta,
-        }
-        features.append({
-            "type": "Feature",
-            "geometry": {
-                "type": "Point",
-                "coordinates": [t.get("lon"), t.get("lat")],
-            },
-            "properties": props,
-        })
+    """The latest known position of every asset."""
+    sweep_delta_engine.ensure_initial_sweep()
+    tracks = db.query_geo_tracks(
+        layer_types=split_layers(layers),
+        since_iso=parse_timestamp(since).isoformat() if since else None,
+        limit=limit,
+        latest_only=True,
+    )
+    # An aircraft or vessel that has been silent for hours is no longer where it was last seen
+    tracks = [
+        t for t in tracks
+        if t["layer_type"] not in MOVING_LAYERS or position_age_minutes(t) <= MAX_MOVING_ASSET_AGE_MINUTES
+    ]
+    features = [track_feature(t, current_telemetry_status(t)) for t in tracks]
 
     # Add GPS interference zones if aircraft present
     gps_zones = spatiotemporal_engine.compute_gps_interference_zones(tracks)
@@ -1152,43 +1137,15 @@ def get_geospatial_replay(
     timestamp_iso: str = Query(..., description="Target timestamp ISO"),
     window_minutes: int = Query(30, ge=1, le=1440),
 ):
-    try:
-        target_dt = datetime.datetime.fromisoformat(timestamp_iso.replace("Z", "+00:00"))
-    except Exception:
-        target_dt = datetime.datetime.now(datetime.timezone.utc)
-
-    start_dt = target_dt - datetime.timedelta(minutes=window_minutes)
-    end_dt = target_dt + datetime.timedelta(minutes=window_minutes)
-
+    """Where each asset was last seen at the given time, looking back `window_minutes`."""
+    target_dt = parse_timestamp(timestamp_iso)
     tracks = db.query_geo_tracks(
-        since_iso=start_dt.isoformat(),
-        until_iso=end_dt.isoformat(),
-        limit=3000,
+        since_iso=(target_dt - datetime.timedelta(minutes=window_minutes)).isoformat(),
+        until_iso=target_dt.isoformat(),
+        limit=5000,
+        latest_only=True,
     )
-    features = []
-    for t in tracks:
-        features.append({
-            "type": "Feature",
-            "geometry": {
-                "type": "Point",
-                "coordinates": [t.get("lon"), t.get("lat")],
-            },
-            "properties": {
-                "track_id": t.get("track_id"),
-                "entity_id": t.get("entity_id"),
-                "layer_type": t.get("layer_type"),
-                "display_label": t.get("display_label"),
-                "callsign_or_name": t.get("callsign_or_name"),
-                "telemetry_status": "HISTORICAL",
-                "speed_kts": t.get("speed_kts"),
-                "altitude_m": t.get("altitude_m"),
-                "heading": t.get("heading"),
-                "is_sanctioned": t.get("is_sanctioned"),
-                "is_military": t.get("is_military"),
-                "observed_at": t.get("observed_at"),
-                "metadata": t.get("metadata", {}),
-            },
-        })
+    features = [track_feature(t, "HISTORICAL") for t in tracks]
     return {
         "type": "FeatureCollection",
         "features": features,
@@ -1200,32 +1157,25 @@ def get_geospatial_replay(
 
 @app.get("/api/v1/geospatial/satellites")
 def get_satellites_endpoint(timestamp_iso: Optional[str] = None):
-    target_dt = None
-    if timestamp_iso:
-        try:
-            target_dt = datetime.datetime.fromisoformat(timestamp_iso.replace("Z", "+00:00"))
-        except Exception:
-            pass
+    # An explicit time also means the positions are not stored: the map polls this every 15 seconds
+    target_dt = parse_timestamp(timestamp_iso) if timestamp_iso else datetime.datetime.now(datetime.timezone.utc)
     return satellite_adapter.fetch_live_satellites(target_time=target_dt)
 
 
 @app.get("/api/v1/geospatial/proximity")
 def get_geospatial_proximity(
-    lat: float = Query(...),
-    lon: float = Query(...),
+    lat: float = Query(..., ge=-90, le=90),
+    lon: float = Query(..., ge=-180, le=180),
     radius_km: float = Query(50.0, ge=1.0, le=500.0),
     layers: Optional[str] = Query(None),
-    limit: int = Query(50, le=200),
+    limit: int = Query(50, ge=1, le=200),
 ):
-    """Argos Atlas-style spatial proximity correlation:
-    Discovers all kinetic assets, infrastructure, and cameras within radius_km.
-    """
-    layer_types = [l.strip().upper() for l in layers.split(",")] if layers else None
+    """Assets whose latest known position is within radius_km of a point."""
     proximate = spatiotemporal_engine.find_proximate_assets(
         center_lat=lat,
         center_lon=lon,
         radius_km=radius_km,
-        layer_types=layer_types,
+        layer_types=split_layers(layers),
         limit=limit,
     )
     return {
@@ -1237,23 +1187,26 @@ def get_geospatial_proximity(
 
 
 # -----------------------------------------------------------------------------
-# V3.0 GEOFENCES & REAL-TIME SSE ENDPOINTS
+# GEOFENCES & REAL-TIME SSE ENDPOINTS
 # -----------------------------------------------------------------------------
 
 class GeofenceCreateRequest(BaseModel):
-    name: str
-    polygon_geojson: Any  # Dict or List or String
+    name: str = Field(min_length=1, max_length=200)
+    polygon_geojson: Any  # GeoJSON Feature or Polygon, or a list of [lon, lat] pairs
     monitored_layers: Optional[List[str]] = None
-    min_severity: str = "MEDIUM"
-    notify_channels: Optional[List[str]] = None
+    min_severity: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "MEDIUM"
+    notify_channels: Optional[List[Literal["SSE", "TELEGRAM", "DISCORD"]]] = None
 
 
 @app.post("/api/v1/geofences")
 def create_geofence_endpoint(req: GeofenceCreateRequest):
-    poly_str = json.dumps(req.polygon_geojson) if not isinstance(req.polygon_geojson, str) else req.polygon_geojson
+    try:
+        ring = parse_polygon(req.polygon_geojson)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=f"Invalid polygon: {e}") from None
     gid = db.create_geofence(
         name=req.name,
-        polygon_geojson=poly_str,
+        polygon_geojson=json.dumps({"type": "Polygon", "coordinates": [ring]}),
         monitored_layers=req.monitored_layers,
         min_severity=req.min_severity,
         notify_channels=req.notify_channels,
@@ -1288,106 +1241,85 @@ async def sse_event_stream():
 
 
 # -----------------------------------------------------------------------------
-# V3.0 PRIVACY-PRESERVING VISUAL INTELLIGENCE STUDIO ENDPOINTS
+# PRIVACY-PRESERVING VISUAL INTELLIGENCE STUDIO ENDPOINTS
 # -----------------------------------------------------------------------------
 
-class VisualAnalyzeJsonRequest(BaseModel):
-    image_b64: str
-    filename: str = "uploaded_asset.jpg"
-    investigation_id: str = "default"
-    blur_bystanders: bool = True
+def is_explicitly_off(value: Any) -> bool:
+    """Blurring is switched off only by a clear "false"; anything unclear keeps it on."""
+    return str(value).strip().lower() in ("false", "0", "off", "no")
 
 
-@app.post("/api/v1/visual/analyze")
-async def analyze_visual_asset(
-    request: Request,
-    blur_bystanders: bool = Query(True),
-):
-    import base64
-    content_type = request.headers.get("content-type", "")
-    img_bytes = b""
-    filename = "unknown.jpg"
-    inv_id = "default"
-    blur = blur_bystanders
-
-    if "application/json" in content_type:
-        body = await request.json()
-        b64_str = body.get("image_b64", "")
-        if "," in b64_str:
-            b64_str = b64_str.split(",", 1)[1]
-        img_bytes = base64.b64decode(b64_str)
-        filename = body.get("filename", "upload.jpg")
-        inv_id = body.get("investigation_id", "default")
-        if "blur_bystanders" in body:
-            blur = bool(body["blur_bystanders"])
-    else:
-        form = await request.form()
-        uploaded_file = form.get("file")
-        if uploaded_file and hasattr(uploaded_file, "read"):
-            img_bytes = await uploaded_file.read()
-            filename = getattr(uploaded_file, "filename", "upload.jpg") or "upload.jpg"
-        elif "image_b64" in form:
-            b64_str = form.get("image_b64", "")
-            if "," in b64_str:
-                b64_str = b64_str.split(",", 1)[1]
-            img_bytes = base64.b64decode(b64_str)
-            filename = form.get("filename", "upload.jpg")
-        if "blur_bystanders" in form:
-            blur = str(form["blur_bystanders"]).lower() in ("true", "1")
-        if "investigation_id" in form:
-            inv_id = str(form["investigation_id"])
-
-    if len(img_bytes) == 0:
-        raise HTTPException(status_code=400, detail="Empty image data.")
-
-    # 1. Media Forensics (EXIF, GPS, C2PA, Hashes)
-    forensics = media_forensics_engine.parse_image_forensics(img_bytes, filename=filename)
-
-    # 2. Vision Engine (YuNet Face Detection, Sharpness Quality Gate, Mandatory Default Bystander Blurring)
-    vision_res = vision_engine.analyze_image(img_bytes, blur_bystanders=blur)
-
-    # 3. Near-duplicate search
-    phash_hex = forensics.get("phash_64", "")
-    similar_assets = db.find_similar_visual_assets(phash_hex, max_hamming=10) if phash_hex else []
-
-    # 4. Save to visual_assets table
-    asset_record = {
-        "investigation_id": inv_id,
+def analyze_and_store_image(image: bytes, filename: str, investigation_id: str, blur: bool) -> Dict[str, Any]:
+    forensics = media_forensics_engine.parse_image_forensics(image, filename=filename)
+    vision = vision_engine.analyze_image(image, blur_bystanders=blur)
+    # Turning blur off only affects this response. The stored copy is always blurred.
+    stored = vision if blur else vision_engine.analyze_image(image, blur_bystanders=True)
+    gps = forensics["gps_coordinates"]
+    asset_id = db.save_visual_asset({
+        "investigation_id": investigation_id,
         "filename": filename,
-        "sha256_hash": forensics.get("sha256_hash", ""),
-        "phash_64": forensics.get("phash_64", ""),
-        "dhash_64": forensics.get("dhash_64", ""),
-        "ahash_64": forensics.get("ahash_64", ""),
-        "width": vision_res.get("dimensions", [0, 0])[0],
-        "height": vision_res.get("dimensions", [0, 0])[1],
-        "laplacian_sharpness": vision_res.get("laplacian_sharpness", 0.0),
-        "quality_grade": vision_res.get("quality_grade", "MODERATE"),
-        "faces_detected": vision_res.get("faces_detected", 0),
-        "bystanders_blurred": blur,
-        "exif_json": forensics.get("exif", {}),
-        "c2pa_json": forensics.get("c2pa", {}),
-        "lat": forensics.get("gps", {}).get("lat") if forensics.get("gps") else None,
-        "lon": forensics.get("gps", {}).get("lon") if forensics.get("gps") else None,
-        "redacted_image_b64": vision_res.get("processed_image_b64", ""),
-    }
-    asset_id = db.save_visual_asset(asset_record)
-
+        "sha256_hash": forensics["sha256_hash"],
+        "phash_64": forensics["phash_64"],
+        "dhash_64": forensics["dhash_64"],
+        "ahash_64": forensics["ahash_64"],
+        "width": vision["dimensions"][0],
+        "height": vision["dimensions"][1],
+        "laplacian_sharpness": vision["laplacian_sharpness"],
+        "quality_grade": vision["quality_grade"],
+        "faces_detected": vision["faces_detected"],
+        "bystanders_blurred": True,
+        "exif_json": forensics["exif"],
+        "c2pa_json": forensics["c2pa"],
+        "lat": gps[0] if gps else None,
+        "lon": gps[1] if gps else None,
+        "redacted_image_b64": stored["processed_image_b64"],
+    })
     return {
         "asset_id": asset_id,
         "filename": filename,
         "forensics": forensics,
         "vision": {
-            "faces_detected": vision_res.get("faces_detected", 0),
-            "laplacian_sharpness": vision_res.get("laplacian_sharpness", 0.0),
-            "quality_grade": vision_res.get("quality_grade", "MODERATE"),
-            "quality_gate_passed": vision_res.get("quality_gate_passed", False),
+            "faces_detected": vision["faces_detected"],
+            "detector_mode": vision["detector_mode"],
+            "redaction_warning": vision["redaction_warning"],
+            "laplacian_sharpness": vision["laplacian_sharpness"],
+            "quality_grade": vision["quality_grade"],
+            "quality_gate_passed": vision["quality_gate_passed"],
             "bystanders_blurred": blur,
-            "face_crops": vision_res.get("faces", []),
+            "face_crops": vision["faces"],
         },
-        "similar_assets_count": len(similar_assets),
-        "similar_assets": similar_assets[:5],
-        "redacted_image_b64": vision_res.get("processed_image_b64", ""),
+        "similar_assets_count": forensics["similar_assets_count"],
+        "similar_assets": forensics["similar_assets"][:5],
+        "redacted_image_b64": vision["processed_image_b64"],
     }
+
+
+@app.post("/api/v1/visual/analyze")
+async def analyze_visual_asset(request: Request, blur_bystanders: bool = Query(True)):
+    """Accepts JSON with `image_b64`, or a multipart form with `file`."""
+    if "application/json" in request.headers.get("content-type", ""):
+        try:
+            fields: Any = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Request body is not valid JSON") from None
+        if not isinstance(fields, dict):
+            raise HTTPException(status_code=400, detail="Expected a JSON object")
+    else:
+        fields = await request.form()
+
+    upload = fields.get("file")
+    if hasattr(upload, "read"):
+        image, name = await read_upload(upload), upload.filename
+    else:
+        image, name = decode_base64_image(fields.get("image_b64", "")), fields.get("filename")
+
+    return await asyncio.to_thread(
+        analyze_and_store_image,
+        image,
+        clean_filename(name, "upload.jpg"),
+        str(fields.get("investigation_id") or "default"),
+        not is_explicitly_off(fields.get("blur_bystanders", blur_bystanders)),
+    )
 
 
 class GalleryEnrollRequest(BaseModel):
@@ -1400,14 +1332,12 @@ class GalleryEnrollRequest(BaseModel):
 
 @app.post("/api/v1/visual/gallery/enroll")
 def enroll_consented_gallery_subject(req: GalleryEnrollRequest):
-    import base64
     if not req.consent_attestation:
         raise HTTPException(
             status_code=403,
             detail="Biometric enrollment rejected: Explicit consent attestation is legally mandatory.",
         )
-    b64_str = req.image_b64.split(",", 1)[1] if "," in req.image_b64 else req.image_b64
-    img_bytes = base64.b64decode(b64_str)
+    img_bytes = decode_base64_image(req.image_b64)
     try:
         result = consent_guard.enroll_subject(
             image_bytes=img_bytes,
@@ -1421,8 +1351,8 @@ def enroll_consented_gallery_subject(req: GalleryEnrollRequest):
         raise HTTPException(status_code=403, detail=str(cve))
     except QualityGateRejectionError as qre:
         raise HTTPException(status_code=422, detail=str(qre))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 class VerifyProbeRequest(BaseModel):
@@ -1433,14 +1363,12 @@ class VerifyProbeRequest(BaseModel):
 
 @app.post("/api/v1/visual/verify")
 def verify_visual_probe(req: VerifyProbeRequest):
-    import base64
     if not req.consent_reason or not req.consent_reason.strip():
         raise HTTPException(
             status_code=403,
             detail="Verification rejected: consent_reason is mandatory. Unconsented stranger matching is architecturally blocked.",
         )
-    b64_str = req.probe_image_b64.split(",", 1)[1] if "," in req.probe_image_b64 else req.probe_image_b64
-    img_bytes = base64.b64decode(b64_str)
+    img_bytes = decode_base64_image(req.probe_image_b64)
     try:
         result = consent_guard.verify_against_gallery(
             probe_image_bytes=img_bytes,
@@ -1452,13 +1380,14 @@ def verify_visual_probe(req: VerifyProbeRequest):
         raise HTTPException(status_code=403, detail=str(cve))
     except QualityGateRejectionError as qre:
         raise HTTPException(status_code=422, detail=str(qre))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @app.get("/api/v1/visual/assets")
-def list_visual_assets_endpoint(limit: int = 100):
-    return db.list_visual_assets(limit=limit)
+def list_visual_assets_endpoint(limit: Limit = 100):
+    """Lists stored images without their pixels; fetch one asset to get its redacted image."""
+    return [{k: v for k, v in a.items() if k != "redacted_image_b64"} for a in db.list_visual_assets(limit=limit)]
 
 
 @app.get("/api/v1/visual/assets/{asset_id}")
@@ -1471,7 +1400,8 @@ def get_visual_asset_endpoint(asset_id: str):
 
 @app.get("/api/v1/visual/gallery")
 def list_gallery_subjects_endpoint(non_expired_only: bool = True):
-    return db.list_consented_faces(non_expired_only=non_expired_only)
+    subjects = db.list_consented_faces(non_expired_only=non_expired_only)
+    return [{k: v for k, v in s.items() if k not in ("embedding_blob", "image_sha256")} for s in subjects]
 
 
 @app.delete("/api/v1/visual/gallery/{gallery_id}")
@@ -1485,7 +1415,7 @@ def revoke_gallery_subject_endpoint(gallery_id: str):
 
 
 # -----------------------------------------------------------------------------
-# V3.0 SANCTIONS & CAMERAS LOOKUP ENDPOINTS
+# SANCTIONS & CAMERAS LOOKUP ENDPOINTS
 # -----------------------------------------------------------------------------
 
 @app.get("/api/v1/sanctions/lookup")
@@ -1526,4 +1456,4 @@ def serve_index():
     index_file = FRONTEND_DIR / "index.html"
     if index_file.exists():
         return HTMLResponse(content=index_file.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>LocalOSINT v2.0 Workstation</h1><p>Frontend loading...</p>")
+    return HTMLResponse("<h1>LocalOSINT</h1><p>The frontend files are missing.</p>", status_code=500)

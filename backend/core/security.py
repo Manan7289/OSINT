@@ -107,6 +107,11 @@ class CircuitBreaker:
 
             return True
 
+    def release_probe(self, connector_id: str) -> None:
+        """Gives back a recovery probe that was granted but never sent."""
+        with self._lock:
+            self._get_entry(connector_id)["probe_in_flight"] = False
+
     def record_success(self, connector_id: str) -> None:
         """Records a successful response, resetting the circuit to CLOSED."""
         with self._lock:
@@ -227,7 +232,7 @@ class OPSECGuard:
                 return False, f"Direct connection to investigated target '{host}' is forbidden in PASSIVE_ONLY mode"
 
         # Check if connecting to a recognized passive intermediary
-        if any(allowed in host for allowed in cls.ALLOWED_PASSIVE_SERVICES):
+        if any(host == allowed or host.endswith("." + allowed) for allowed in cls.ALLOWED_PASSIVE_SERVICES):
             return True, f"Request to verified passive aggregator '{host}' permitted"
 
         # Default permit if connector is marked passive and not direct target

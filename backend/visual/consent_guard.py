@@ -2,9 +2,9 @@
 
 Strictly enforces:
   1. Mandatory legal consent attestation (consent_attestation == True).
-  2. Documented investigation purpose & automatic 90-day gallery expiration.
-  3. Laplacian variance & resolution Quality Gate (rejects blurry / low-res images).
-  4. Tamper-evident SHA-256 audit log tracking for every biometric matching attempt.
+  2. Documented investigation purpose & gallery expiration after at most 90 days.
+  3. Quality gate on the face crop (rejects blurry or small faces).
+  4. Hash-chained audit log entry for every completed comparison.
   5. SFace 128-D cosine similarity matching (threshold >= 0.363).
 """
 
@@ -12,14 +12,13 @@ from __future__ import annotations
 
 import datetime
 import hashlib
-import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from backend.core.database import DatabaseManager, db
-from backend.visual.vision_engine import vision_engine
+from backend.visual.vision_engine import _overlap, vision_engine
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +41,28 @@ class ConsentGuard:
     def __init__(self, database: DatabaseManager = db) -> None:
         self.db = database
 
+    @staticmethod
+    def _single_face(image_bytes: bytes, bbox: Optional[List[int]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Finds the face to compare and applies the quality gate to it."""
+        if bbox is not None and (len(bbox) != 4 or bbox[2] <= 0 or bbox[3] <= 0):
+            raise ValueError("bbox must be [x, y, width, height] with a positive size.")
+        analysis = vision_engine.analyze_image(image_bytes, blur_bystanders=False)
+        sharpness = analysis["laplacian_sharpness"]
+        if not analysis["quality_gate_passed"]:
+            raise QualityGateRejectionError(
+                f"Image is too blurry to compare faces (sharpness {sharpness}, minimum 40.0)."
+            )
+        faces = analysis["faces"]
+        if bbox is not None:
+            faces = [f for f in faces if _overlap(f["bbox"], bbox) >= 0.5]
+        if len(faces) != 1:
+            raise QualityGateRejectionError(
+                f"Expected exactly one face in the image or selected area, found {len(faces)}."
+            )
+        if not faces[0]["verification_allowed"]:
+            raise QualityGateRejectionError(faces[0]["quality_warning"])
+        return analysis, faces[0]
+
     def enroll_subject(
         self,
         image_bytes: bytes,
@@ -62,16 +83,9 @@ class ConsentGuard:
         if not consent_purpose.strip():
             raise ValueError("consent_purpose must document the authorized case or legal basis.")
 
-        # Check image quality before enrollment
-        analysis = vision_engine.analyze_image(image_bytes, blur_bystanders=False)
+        analysis, face = self._single_face(image_bytes, None)
         sharpness = analysis["laplacian_sharpness"]
-        if sharpness < 40.0:
-            raise QualityGateRejectionError(
-                f"Cannot enroll blurry reference image (Laplacian variance {sharpness} < 40.0). Provide a sharp reference image."
-            )
-
-        # Extract 128-D embedding
-        emb = vision_engine.extract_face_embedding(image_bytes)
+        emb = vision_engine.extract_face_embedding(image_bytes, bbox=face["bbox"])
         emb_bytes = emb.tobytes()
         image_sha256 = hashlib.sha256(image_bytes).hexdigest()
 
@@ -119,33 +133,10 @@ class ConsentGuard:
                 "consent_reason is required. Unconsented stranger matching is architecturally blocked."
             )
 
-        # 1. Quality Gate Check
-        analysis = vision_engine.analyze_image(probe_image_bytes, blur_bystanders=False)
+        analysis, face = self._single_face(probe_image_bytes, bbox)
         sharpness = analysis["laplacian_sharpness"]
-        width, height = analysis["dimensions"]
-
-        crop_w = bbox[2] if bbox else width
-        crop_h = bbox[3] if bbox else height
-
-        if sharpness < 40.0 or crop_w < 48 or crop_h < 48:
-            raise QualityGateRejectionError(
-                f"Image or face crop failed Quality Gate (sharpness={sharpness}, res={crop_w}x{crop_h}px). "
-                "Biometric matching blocked to prevent low-resolution false positives."
-            )
-
-        # 2. Extract probe embedding
-        probe_emb = vision_engine.extract_face_embedding(probe_image_bytes, bbox=bbox)
-
-        # 3. Load non-expired gallery entries
+        probe_emb = vision_engine.extract_face_embedding(probe_image_bytes, bbox=face["bbox"])
         gallery = self.db.list_consented_faces(non_expired_only=True)
-        if not gallery:
-            return {
-                "matches_found": 0,
-                "best_match": None,
-                "quality_grade": analysis["quality_grade"],
-                "laplacian_sharpness": sharpness,
-                "message": "Gallery is empty or all enrollments have expired.",
-            }
 
         candidates = []
         for subject in gallery:
@@ -166,23 +157,32 @@ class ConsentGuard:
             })
 
         candidates.sort(key=lambda x: x["cosine_similarity"], reverse=True)
-        best = candidates[0] if candidates else None
         matches = [c for c in candidates if c["is_match"]]
+        best = matches[0] if matches else None
 
-        # 4. Audit logging
-        self.db.append_audit_log(
+        audit = self.db.append_audit_log(
             action="CONSENT_GATED_FACE_VERIFY",
-            details=f"Verified face against {len(gallery)} gallery subjects for reason: '{consent_reason}'. Best match: {best.get('subject_name') if best else 'None'} ({best.get('cosine_similarity') if best else 0.0})",
+            details=(
+                f"Compared one face with {len(candidates)} enrolled subject(s) for reason: '{consent_reason.strip()}'. "
+                f"Match: {best['gallery_id'] if best else 'none'}"
+            ),
         )
 
+        # Subjects who did not match are never named: only the best score is reported
         return {
+            "matched": best is not None,
             "matches_found": len(matches),
             "best_match": best,
             "matches": matches,
-            "all_evaluated": candidates,
+            "subject_name": best["subject_name"] if best else None,
+            "similarity_score": best["cosine_similarity"] if best else None,
+            "best_similarity": candidates[0]["cosine_similarity"] if candidates else None,
+            "match_threshold": min_cosine_threshold,
+            "gallery_size": len(candidates),
+            "audit_log_id": audit["id"],
             "quality_grade": analysis["quality_grade"],
             "laplacian_sharpness": sharpness,
-            "verified_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "verified_at": audit["timestamp"],
         }
 
 

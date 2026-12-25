@@ -119,6 +119,7 @@ class AppController {
             this.currentWorkspaceId = list[0].id;
             sel.value = this.currentWorkspaceId;
           }
+          sel.addEventListener('change', () => { this.currentWorkspaceId = sel.value; });
         }
       }
     } catch (e) {
@@ -139,18 +140,19 @@ class AppController {
         const data = JSON.parse(e.data);
         if (window.sweepDeltaHud) {
           window.sweepDeltaHud.fetchLatestSweep();
+          window.sweepDeltaHud.refreshAutoSweepStatus();
         }
         if (window.globeMap) {
           window.globeMap.fetchLayers();
         }
         this.playTacticalChirp(data.escalation_score > 60 ? 'HIGH' : 'LOW');
-        this.showToast(`Crucix Sweep complete (Tension: ${data.escalation_score}/100)`, 'success');
+        this.showToast(`Sweep complete (Tension: ${data.escalation_score}/100)`, 'success');
       });
 
       this.sseSource.addEventListener('GEOFENCE_BREACH', (e) => {
         const data = JSON.parse(e.data);
         this.playTacticalChirp('CRITICAL');
-        this.showToast(`ALERT: Geofence breach detected (${data.severity || 'HIGH'})`, 'error');
+        this.showToast(`Geofence alert (${data.severity || 'HIGH'}): ${data.title || data.zone_name}`, 'error');
       });
 
       this.sseSource.onerror = () => {
@@ -220,27 +222,44 @@ class AppController {
       item.style.cursor = 'pointer';
       item.innerHTML = `
         <div>
-          <strong style="color:var(--accent-cyan);">${r.display_label || r.raw_value || 'Entity'}</strong> 
-          <small style="color:var(--text-dim); margin-left:6px;">${r.ftm_schema || ''}</small>
-          <div style="font-size:10px; color:var(--text-muted);">${r.location_label || ''} | Risk: ${r.risk_score || 0}</div>
+          <strong style="color:var(--accent-cyan);">${esc(r.title || 'Untitled')}</strong>
+          <small style="color:var(--text-dim); margin-left:6px;">${esc(r.record_kind)}</small>
+          <div style="font-size:10px; color:var(--text-muted);">${esc(r.identifiers)}</div>
         </div>
         <div>
-          <span class="badge-telemetry live">Score: ${(r.rrf_score || r.hybrid_score || 0).toFixed(2)}</span>
+          <span class="badge-telemetry bootstrap">Score: ${(r.rrf_score || 0).toFixed(3)}</span>
         </div>
       `;
 
       item.addEventListener('click', () => {
+        if (r.record_kind !== 'ENTITY') return;
         modal.classList.add('hidden');
-        if (r.latitude != null && r.longitude != null && window.globeMap) {
-          window.globeMap.flyToCoords(r.latitude, r.longitude, 12);
-        }
-        this.selectEntity(r, r.latitude, r.longitude);
+        this.openEntity(r.record_id);
       });
 
       container.appendChild(item);
     });
 
     modal.classList.remove('hidden');
+  }
+
+  /** Loads a case entity found by search and shows it in the inspector. */
+  async openEntity(entityId) {
+    try {
+      const res = await fetch(`/api/workspaces/${this.currentWorkspaceId}/graph/node/${encodeURIComponent(entityId)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const entity = await res.json();
+      if (entity.latitude != null && entity.longitude != null && window.globeMap) {
+        window.globeMap.flyToCoords(entity.latitude, entity.longitude, 12);
+      }
+      this.selectEntity(
+        { ...entity, callsign_or_name: entity.canonical_value, layer_type: entity.ftm_schema, source_network: 'Case entity', telemetry_status: 'STORED' },
+        entity.latitude,
+        entity.longitude
+      );
+    } catch (e) {
+      this.showToast('Could not load the entity.', 'error');
+    }
   }
 
   bindTopBarActions() {
@@ -253,18 +272,13 @@ class AppController {
       btnBriefing.addEventListener('click', async () => {
         modalBriefing.classList.remove('hidden');
         const contentEl = document.getElementById('briefing-markdown-content');
-        if (contentEl) contentEl.innerHTML = '<em>Synthesizing grounded AI SitRep briefing...</em>';
+        if (contentEl) contentEl.innerHTML = '<em>Building the briefing...</em>';
 
         try {
           const res = await fetch('/api/v1/sweeps/latest/briefing');
           if (res.ok) {
             const data = await res.json();
-            const md = data.briefing_markdown || 'No briefing available.';
-            if (typeof marked !== 'undefined') {
-              contentEl.innerHTML = marked.parse(md);
-            } else {
-              contentEl.textContent = md;
-            }
+            renderMarkdown(contentEl, data.briefing_markdown || 'No briefing available.');
           }
         } catch (e) {
           if (contentEl) contentEl.textContent = 'Failed to generate briefing.';
@@ -328,7 +342,7 @@ class AppController {
       const res = await fetch(`/api/v1/geospatial/proximity?lat=${lat}&lon=${lon}&radius_km=${radiusKm}&limit=30`);
       if (!res.ok) throw new Error("Proximity correlation failed");
       const data = await res.json();
-      const assets = data.proximate_assets || [];
+      const assets = (data.proximate_assets || []).filter(a => a.entity_id !== this.selectedEntity?.entity_id);
 
       if (badgeEl) badgeEl.textContent = assets.length;
       listEl.innerHTML = '';
@@ -347,20 +361,20 @@ class AppController {
         else if (item.is_military) dotColor = '#F59E0B';
         else if (item.layer_type === 'VESSEL') dotColor = '#10B981';
         else if (item.layer_type === 'CAMERA') dotColor = '#22D3EE';
-        else if (item.layer_type === 'QUAKE') dotColor = '#F97316';
+        else if (item.layer_type === 'EARTHQUAKE') dotColor = '#F97316';
 
         // Format bearing to compass
         const compassDirs = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
-        const compassIdx = Math.round((item.bearing || 0) / 22.5) % 16;
+        const compassIdx = Math.round((item.bearing_deg || 0) / 22.5) % 16;
         const compass = compassDirs[compassIdx];
 
         row.innerHTML = `
           <div class="prox-left">
             <span class="prox-dot" style="background:${dotColor};"></span>
             <div>
-              <div class="prox-name">${item.display_label || item.callsign_or_name || 'Asset'}</div>
+              <div class="prox-name">${esc(item.display_label || item.callsign_or_name || 'Asset')}</div>
               <div class="prox-meta">
-                ${item.layer_type || ''} 
+                ${esc(item.layer_type)} 
                 ${item.speed_kts ? `· ${item.speed_kts.toFixed(0)} kts` : ''} 
                 ${item.altitude_m ? `· ${Math.round(item.altitude_m)}m` : ''}
               </div>
@@ -368,7 +382,7 @@ class AppController {
           </div>
           <div class="prox-dist-wrap">
             <div class="prox-dist">${item.distance_km.toFixed(1)} km</div>
-            <div class="prox-bearing font-mono">${Math.round(item.bearing || 0).toString().padStart(3, '0')}° ${compass}</div>
+            <div class="prox-bearing font-mono">${Math.round(item.bearing_deg || 0).toString().padStart(3, '0')}° ${compass}</div>
           </div>
         `;
 
@@ -404,20 +418,20 @@ class AppController {
       if (props.is_military) {
         badgesContainer.innerHTML += '<span class="badge-telemetry live">MILITARY</span>';
       }
-      const status = props.telemetry_status || 'LIVE';
-      badgesContainer.innerHTML += `<span class="badge-telemetry live">${status}</span>`;
-      badgesContainer.innerHTML += `<span class="badge-telemetry bootstrap">${props.layer_type || 'ENTITY'}</span>`;
+      const status = props.telemetry_status || 'UNKNOWN';
+      badgesContainer.innerHTML += `<span class="badge-telemetry ${statusClass(status)}">${esc(status)}</span>`;
+      badgesContainer.innerHTML += `<span class="badge-telemetry bootstrap">${esc(props.layer_type || 'ENTITY')}</span>`;
     }
 
     // Properties grid
     const grid = document.getElementById('inspector-props-grid');
     if (grid) {
       grid.innerHTML = `
-        <div class="prop-cell"><span class="prop-label">CALLSIGN / NAME</span><span class="prop-value">${props.callsign_or_name || 'N/A'}</span></div>
-        <div class="prop-cell"><span class="prop-label">NETWORK</span><span class="prop-value">${props.source_network || 'ADSB/AIS'}</span></div>
+        <div class="prop-cell"><span class="prop-label">CALLSIGN / NAME</span><span class="prop-value">${esc(props.callsign_or_name || 'N/A')}</span></div>
+        <div class="prop-cell"><span class="prop-label">NETWORK</span><span class="prop-value">${esc(props.source_network || 'N/A')}</span></div>
         <div class="prop-cell"><span class="prop-label">ALTITUDE</span><span class="prop-value">${props.altitude_m != null ? Math.round(props.altitude_m) + ' m' : 'Surface'}</span></div>
         <div class="prop-cell"><span class="prop-label">SPEED</span><span class="prop-value">${props.speed_kts != null ? props.speed_kts.toFixed(1) + ' kts' : 'Stationary'}</span></div>
-        <div class="prop-cell"><span class="prop-label">HEADING</span><span class="prop-value">${props.heading != null ? props.heading + '°' : 'N/A'}</span></div>
+        <div class="prop-cell"><span class="prop-label">HEADING</span><span class="prop-value">${props.heading != null ? Math.round(props.heading) + '°' : 'N/A'}</span></div>
         <div class="prop-cell"><span class="prop-label">COORDINATES</span><span class="prop-value">${lat != null && lon != null ? `${lat.toFixed(4)}°, ${lon.toFixed(4)}°` : 'N/A'}</span></div>
       `;
     }
@@ -430,7 +444,7 @@ class AppController {
         sanctionBox.innerHTML = `
           <div style="background:rgba(239,68,68,0.15); border:1px solid #EF4444; border-radius:4px; padding:8px; color:#FCA5A5;">
             <strong>⚠️ OFAC SDN SANCTION RECORD DETECTED</strong><br>
-            Matched Asset: ${props.display_label || props.callsign_or_name}<br>
+            Matched Asset: ${esc(props.display_label || props.callsign_or_name)}<br>
             Reference: US Treasury SDN List Cross-Reference
           </div>
         `;
@@ -449,12 +463,7 @@ class AppController {
           snapBtn.onclick = () => {
             const vsModal = document.getElementById('modal-visual-studio');
             if (vsModal) vsModal.classList.remove('hidden');
-            // If camera snapshot url exists, analyze it
-            const snapUrl = props.metadata?.snapshot_url;
-            if (snapUrl) {
-              const previewImg = document.getElementById('visual-processed-img');
-              if (previewImg) previewImg.src = snapUrl;
-            }
+            this.showToast('Camera frames are not fetched automatically. Save the frame and upload it here.', 'info');
           };
         }
       } else {
@@ -543,7 +552,7 @@ class AppController {
     const btnUnmerge = document.getElementById('btn-unmerge-resolution');
     if (btnUnmerge) {
       btnUnmerge.addEventListener('click', () => {
-        this.showToast("Merge ledger intact. No duplicate links requiring unmerge.", "success");
+        this.showToast("Merges are reversed through the API: POST /api/workspaces/{id}/resolution/unmerge", "info");
       });
     }
   }
@@ -553,7 +562,7 @@ class AppController {
     if (!container) return;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
-    toast.innerHTML = `<span>${type === 'error' ? '❌' : '✓'}</span><span>${message}</span>`;
+    toast.innerHTML = `<span>${type === 'error' ? '❌' : '✓'}</span><span>${esc(message)}</span>`;
     container.appendChild(toast);
     setTimeout(() => {
       toast.style.opacity = '0';

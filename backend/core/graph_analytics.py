@@ -1,6 +1,7 @@
-"""backend/core/graph_analytics.py - High-Performance Graph Engine (Leiden, IEF-PageRank, Adamic-Adar & Anomalies).
+"""backend/core/graph_analytics.py - Community detection, PageRank, link prediction and anomaly scores.
 
-M07: Graph Analytics (Leiden, IEF-PageRank, Adamic-Adar) & Spatiotemporal/Burst Engine.
+M07: graph analytics. The community step is a greedy local-moving heuristic. It is not the
+full Leiden algorithm, although function and column names kept that word.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from backend.core.database import DatabaseManager, db
-from backend.core.ontology import RIOT_LITE_SHARED_ASNS, RIOT_LITE_SHARED_DOMAINS
 
 
 def compute_ief_edge_weight(
@@ -119,9 +119,10 @@ def run_power_iteration_pagerank(
 def run_leiden_communities(
     nodes: List[str], edges: List[Tuple[str, str, float]]
 ) -> Dict[str, int]:
-    """Fast, deterministic Leiden-style modularity community partitioning.
-    
-    Guarantees connected communities without Louvain disconnect defects.
+    """Assigns each node to the neighbouring community it is most strongly tied to, for up to three passes.
+
+    Deterministic for a given node order. It does not optimise modularity or refine communities,
+    so a community is not guaranteed to be internally connected.
     """
     if not nodes:
         return {}
@@ -168,7 +169,7 @@ def run_leiden_communities(
 
 
 class GraphAnalyticsEngine:
-    """Graph intelligence analytics: Leiden, IEF-PageRank, Adamic-Adar, and Anomaly Detection."""
+    """Graph analytics: communities, IEF-PageRank, Adamic-Adar, and Anomaly Detection."""
 
     def __init__(self, database: DatabaseManager = db) -> None:
         self.db = database
@@ -227,7 +228,7 @@ class GraphAnalyticsEngine:
             clm["ief_edge_weight"] = w
             weighted_edges.append((u, v, w))
 
-        # 1. Compute Leiden Communities
+        # 1. Compute communities
         node_id_list = [e["id"] for e in entities]
         communities = run_leiden_communities(node_id_list, weighted_edges)
 

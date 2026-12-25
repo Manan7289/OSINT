@@ -6,13 +6,16 @@ M02: Bitemporal SQLite WAL/FTS5/R*Tree & FollowTheMoney Storage Engine.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
+import re
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 
 from backend.core.config import DB_PATH, vault
 from backend.core.ontology import (
@@ -21,6 +24,14 @@ from backend.core.ontology import (
     generate_blocking_keys,
 )
 from backend.core.security import HashChainedAuditLogger
+
+class NotFoundError(ValueError):
+    """A referenced record does not exist in the given workspace."""
+
+
+class ConflictError(ValueError):
+    """The request is valid but conflicts with the current state."""
+
 
 SCHEMA_SQL = """
 -- TABLE 1: workspaces (Investigation Case Isolation)
@@ -152,7 +163,8 @@ CREATE TABLE IF NOT EXISTS entity_merge_ledger (
     waterfall_explanation_json TEXT NOT NULL DEFAULT '[]',
     is_reverted INTEGER NOT NULL DEFAULT 0,
     merged_at TEXT NOT NULL,
-    reverted_at TEXT
+    reverted_at TEXT,
+    merge_context_json TEXT NOT NULL DEFAULT '{}'
 );
 
 -- TABLE 8: timeline_events (Chronological & Kleinberg Burst Events)
@@ -370,6 +382,13 @@ CREATE TABLE IF NOT EXISTS geofence_zones (
     created_at TEXT NOT NULL
 );
 
+-- Assets that were inside each zone at the last sweep, so ENTERED_GEOFENCE fires once per visit
+CREATE TABLE IF NOT EXISTS geofence_presence (
+    geofence_id TEXT NOT NULL REFERENCES geofence_zones(geofence_id) ON DELETE CASCADE,
+    entity_id TEXT NOT NULL,
+    PRIMARY KEY (geofence_id, entity_id)
+);
+
 -- TABLE 20: visual_assets & consented_face_gallery (Privacy-Preserving Visual Studio)
 CREATE TABLE IF NOT EXISTS visual_assets (
     asset_id TEXT PRIMARY KEY,
@@ -408,7 +427,7 @@ CREATE TABLE IF NOT EXISTS consented_face_gallery (
 """
 
 DEFAULT_CONNECTORS = [
-    # 18 Keyless Public Connectors
+    # Keyless Public Connectors
     ("dns_doh", "Cloudflare DoH DNS", "Network & DNS", "Cloudflare", "A", 0, 1, 1, 60, "https://cloudflare-dns.com/dns-query", "https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/", "Authoritative DNS resolution (A, AAAA, MX, NS, TXT) via Cloudflare DoH"),
     ("rdap_bootstrap", "IANA / RIR RDAP", "Registry & WHOIS", "ICANN_RIR", "A", 0, 1, 1, 30, "https://rdap.org", "https://about.rdap.org/", "Authoritative registration data (IP, ASN, Domain ownership)"),
     ("crtsh_ct", "crt.sh Certificate Transparency", "Certificates & Infrastructure", "Sectigo_crtsh", "A", 0, 1, 1, 20, "https://crt.sh", "https://crt.sh", "Subdomain and SAN certificate discovery via public CT logs"),
@@ -431,6 +450,8 @@ DEFAULT_CONNECTORS = [
     ("github_rest", "GitHub Public REST", "Code & Developer", "GitHub", "B", 0, 1, 1, 30, "https://api.github.com", "https://docs.github.com/en/rest", "Public GitHub profiles, organizations, and source code repositories"),
     ("nominatim_osm", "OpenStreetMap Nominatim", "Geospatial", "OpenStreetMap", "A", 0, 1, 1, 30, "https://nominatim.openstreetmap.org", "https://nominatim.org/release-docs/latest/api/Overview/", "Forward and reverse geocoding for geographic location resolution"),
     ("local_doc_forensics", "Local Document Forensics", "Local File Forensics", "LocalHost", "A", 0, 0, 1, 120, "local://forensics", "https://github.com/Manan7289/OSINT", "Local file metadata, EXIF, pypdf, python-docx, and embedded IOC extraction"),
+    # Fetches the target's own page, so it is active reconnaissance and off by default
+    ("web_document_osint", "Web Page Metadata (active)", "Web & Telemetry", "TargetSite", "C", 0, 0, 0, 10, "https://", "https://github.com/Manan7289/OSINT", "Downloads a page from the target itself and extracts observables. Contacts the target directly"),
     # 6 Optional Keyed Connectors
     ("shodan_pro", "Shodan Pro API", "Vulnerability & Network", "Shodan", "A", 1, 0, 1, 60, "https://api.shodan.io", "https://developer.shodan.io/", "Full Shodan search queries, vulnerability history, and banners (BYO Key)"),
     ("virustotal_v3", "VirusTotal v3 API", "Threat Intelligence", "Google_VT", "A", 1, 0, 1, 15, "https://www.virustotal.com/api/v3", "https://developers.virustotal.com/reference/overview", "Multi-engine malware verdicts, passive DNS resolutions, and threat actor tags (BYO Key)"),
@@ -440,12 +461,32 @@ DEFAULT_CONNECTORS = [
     ("alienvault_otx", "AlienVault OTX", "Threat Intelligence", "AT_T_Cyber", "B", 1, 0, 1, 30, "https://otx.alienvault.com/api/v1", "https://otx.alienvault.com/api", "Crowdsourced Open Threat Exchange pulses and IOC correlation (BYO Key)"),
 ]
 
+# Connectors that have a working handler. The rest are catalogue entries only:
+# they can hold a key and a rate limit, but running them reports SKIPPED.
+IMPLEMENTED_CONNECTORS = frozenset({
+    "dns_doh",
+    "rdap_bootstrap",
+    "crtsh_ct",
+    "ripestat_data",
+    "shodan_internetdb",
+    "cisa_kev",
+    "first_epss",
+    "gleif_lei",
+    "nominatim_osm",
+    "web_document_osint",
+    "local_doc_forensics",
+})
+
+FTS_STOPWORDS = frozenset(
+    "about does from have into that their them there these they this those what when where which with would".split()
+)
+
 DEFAULT_SETTINGS = [
     ("opsec_mode", "STANDARD"),
     ("offline_mode", "false"),
     ("ai_provider", "local_graphrag"),
     ("staging_threshold", "50"),
-    ("user_agent", "LocalOSINT-Workstation/2.0 (Defensive-Research; +http://localhost:8000)"),
+    ("user_agent", "LocalOSINT-Workstation/3.0 (Defensive-Research; +http://localhost:8000)"),
 ]
 
 
@@ -492,23 +533,26 @@ class DatabaseManager:
             # Set schema version
             conn.execute("PRAGMA user_version = 2;")
 
-            # Seed default connectors if empty
-            cur = conn.execute("SELECT COUNT(*) FROM connector_configs;")
-            if cur.fetchone()[0] == 0:
-                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                for c in DEFAULT_CONNECTORS:
-                    cid, dname, cat, lineage, rel, req_key, enabled, is_pass, rpm, base_url, docs_url, desc = c
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO connector_configs (
-                            connector_id, display_name, category, upstream_lineage_family,
-                            default_admiralty_reliability, requires_api_key, encrypted_api_key,
-                            enabled, is_passive, rate_limit_rpm, cache_ttl_seconds,
-                            circuit_state, failure_count, base_url, docs_url, description, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 3600, 'CLOSED', 0, ?, ?, ?, ?);
-                        """,
-                        (cid, dname, cat, lineage, rel, req_key, enabled, is_pass, rpm, base_url, docs_url, desc, now),
-                    )
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(entity_merge_ledger);")}
+            if "merge_context_json" not in columns:
+                conn.execute("ALTER TABLE entity_merge_ledger ADD COLUMN merge_context_json TEXT NOT NULL DEFAULT '{}';")
+
+            # Seed default connectors (existing rows keep the user's settings)
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            for c in DEFAULT_CONNECTORS:
+                cid, dname, cat, lineage, rel, req_key, enabled, is_pass, rpm, base_url, docs_url, desc = c
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO connector_configs (
+                        connector_id, display_name, category, upstream_lineage_family,
+                        default_admiralty_reliability, requires_api_key, encrypted_api_key,
+                        enabled, is_passive, rate_limit_rpm, cache_ttl_seconds,
+                        circuit_state, failure_count, base_url, docs_url, description, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 3600, 'CLOSED', 0, ?, ?, ?, ?);
+                    """,
+                    (cid, dname, cat, lineage, rel, req_key, enabled, is_pass, rpm, base_url, docs_url, desc, now),
+                )
+            conn.execute("DELETE FROM http_cache WHERE expires_epoch < ?;", (time.time(),))
 
             # Seed default app settings
             now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -533,7 +577,6 @@ class DatabaseManager:
         staging_threshold: int = 50,
         tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        import uuid
         ws_id = f"ws_{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         scope_json = json.dumps(scope_domains or [])
@@ -630,7 +673,6 @@ class DatabaseManager:
         tags: Optional[List[str]] = None,
         canonical_value: Optional[str] = None,
     ) -> Dict[str, Any]:
-        import uuid
         auto_canon, auto_label, is_shared = canonicalize_entity(ftm_schema, raw_value)
         canon_val = canonical_value if canonical_value is not None else auto_canon
         final_label = display_label or auto_label
@@ -647,26 +689,51 @@ class DatabaseManager:
 
         with self.get_connection() as conn:
             cur = conn.execute(
-                "SELECT id, independent_source_count, first_seen_at FROM entities WHERE workspace_id = ? AND ftm_schema = ? AND canonical_value = ?;",
+                "SELECT * FROM entities WHERE workspace_id = ? AND ftm_schema = ? AND canonical_value = ?;",
                 (workspace_id, ftm_schema, canon_val),
             )
             existing = cur.fetchone()
 
             if existing:
                 ent_id = existing["id"]
-                src_count = existing["independent_source_count"] + 1
+                old_props = json.loads(existing["properties_json"])
+                old_aliases = json.loads(existing["aliases_json"])
+                old_tags = json.loads(existing["tags_json"])
+                old_reasons = json.loads(existing["risk_reasons_json"])
+                # A re-observation adds to what is known; it never erases it.
+                merged_props = json.dumps({**old_props, **(properties or {})})
+                merged_label = display_label or existing["display_label"]
                 conn.execute(
                     """
                     UPDATE entities SET
                         display_label = ?,
+                        is_staged = MIN(is_staged, ?),
                         risk_score = MAX(risk_score, ?),
-                        independent_source_count = ?,
+                        risk_reasons_json = ?,
+                        latitude = COALESCE(?, latitude),
+                        longitude = COALESCE(?, longitude),
+                        geohash_8 = CASE WHEN ? != '' THEN ? ELSE geohash_8 END,
+                        location_label = CASE WHEN ? != '' THEN ? ELSE location_label END,
+                        independent_source_count = independent_source_count + 1,
                         last_seen_at = ?,
-                        properties_json = ?
+                        properties_json = ?,
+                        aliases_json = ?,
+                        tags_json = ?
                     WHERE id = ?;
                     """,
-                    (final_label, risk_score, src_count, now, prop_json, ent_id),
+                    (
+                        merged_label, is_staged, risk_score,
+                        json.dumps(list(dict.fromkeys(old_reasons + (risk_reasons or [])))),
+                        latitude if geohash_val else None, longitude if geohash_val else None,
+                        geohash_val, geohash_val, location_label, location_label,
+                        now, merged_props,
+                        json.dumps(list(dict.fromkeys(old_aliases + (aliases or [])))),
+                        json.dumps(list(dict.fromkeys(old_tags + (tags or [])))),
+                        ent_id,
+                    ),
                 )
+                if merged_label != existing["display_label"] or merged_props != existing["properties_json"]:
+                    self.index_entity(conn, ent_id)
             else:
                 ent_id = f"ent_{uuid.uuid4().hex[:12]}"
                 conn.execute(
@@ -691,33 +758,45 @@ class DatabaseManager:
                         now, now,
                     ),
                 )
-                # Index blocking keys
-                keys = generate_blocking_keys(ftm_schema, canon_val)
-                for ptype, bkey in keys:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO entity_blocking_keys (entity_id, workspace_id, pass_type, blocking_key) VALUES (?, ?, ?, ?);",
-                        (ent_id, workspace_id, ptype, bkey),
-                    )
-                # Index in FTS5
-                conn.execute(
-                    "INSERT INTO search_index_fts (record_id, workspace_id, record_kind, title, identifiers, body_text) VALUES (?, ?, 'ENTITY', ?, ?, ?);",
-                    (ent_id, workspace_id, final_label, f"{canon_val} {ftm_schema}", prop_json),
-                )
+                self.index_entity(conn, ent_id)
 
         return self.get_entity(ent_id)
 
+    @staticmethod
+    def index_entity(conn: sqlite3.Connection, entity_id: str) -> None:
+        """Rebuilds the blocking keys and the full-text row of one entity."""
+        row = conn.execute("SELECT * FROM entities WHERE id = ?;", (entity_id,)).fetchone()
+        conn.execute("DELETE FROM search_index_fts WHERE record_id = ?;", (entity_id,))
+        conn.execute("DELETE FROM entity_blocking_keys WHERE entity_id = ?;", (entity_id,))
+        if row is None:
+            return
+        conn.executemany(
+            "INSERT OR IGNORE INTO entity_blocking_keys (entity_id, workspace_id, pass_type, blocking_key) VALUES (?, ?, ?, ?);",
+            [
+                (entity_id, row["workspace_id"], pass_type, key)
+                for pass_type, key in generate_blocking_keys(row["ftm_schema"], row["canonical_value"])
+            ],
+        )
+        conn.execute(
+            "INSERT INTO search_index_fts (record_id, workspace_id, record_kind, title, identifiers, body_text) VALUES (?, ?, 'ENTITY', ?, ?, ?);",
+            (
+                entity_id, row["workspace_id"], row["display_label"],
+                f"{row['canonical_value']} {row['ftm_schema']}",
+                f"{row['properties_json']} {row['aliases_json']}",
+            ),
+        )
+
+    @staticmethod
+    def _entity_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        res = dict(row)
+        for field in ("properties", "aliases", "tags", "risk_reasons"):
+            res[field] = json.loads(res.pop(f"{field}_json"))
+        return res
+
     def get_entity(self, entity_id: str) -> Optional[Dict[str, Any]]:
         with self.get_connection() as conn:
-            cur = conn.execute("SELECT * FROM entities WHERE id = ?;", (entity_id,))
-            row = cur.fetchone()
-            if not row:
-                return None
-            res = dict(row)
-            res["properties"] = json.loads(res.pop("properties_json"))
-            res["aliases"] = json.loads(res.pop("aliases_json"))
-            res["tags"] = json.loads(res.pop("tags_json"))
-            res["risk_reasons"] = json.loads(res.pop("risk_reasons_json"))
-            return res
+            row = conn.execute("SELECT * FROM entities WHERE id = ?;", (entity_id,)).fetchone()
+            return self._entity_from_row(row) if row else None
 
     def list_entities(
         self,
@@ -728,7 +807,7 @@ class DatabaseManager:
         search_query: Optional[str] = None,
         limit: int = 500,
     ) -> List[Dict[str, Any]]:
-        query = "SELECT id FROM entities WHERE workspace_id = ?"
+        query = "SELECT * FROM entities WHERE workspace_id = ?"
         params: List[Any] = [workspace_id]
 
         if not include_staged:
@@ -748,14 +827,15 @@ class DatabaseManager:
 
         with self.get_connection() as conn:
             cur = conn.execute(query, params)
-            ids = [r["id"] for r in cur.fetchall()]
-        return [self.get_entity(eid) for eid in ids if eid]
+            return [self._entity_from_row(r) for r in cur.fetchall()]
 
     def promote_staged_entities(
         self, workspace_id: str, entity_ids: Optional[List[str]] = None, min_risk: Optional[int] = None
     ) -> int:
         with self.get_connection() as conn:
-            if entity_ids:
+            if entity_ids is not None:
+                if not entity_ids:
+                    return 0
                 placeholders = ",".join("?" for _ in entity_ids)
                 params: List[Any] = [workspace_id] + entity_ids
                 cur = conn.execute(
@@ -796,7 +876,6 @@ class DatabaseManager:
         valid_until: Optional[str] = None,
         evidence_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        import uuid
         claim_id = f"clm_{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         b, d, u, a = sl_opinion or (0.75, 0.00, 0.25, 0.50)
@@ -804,6 +883,16 @@ class DatabaseManager:
         attr_json = json.dumps(attributes or {})
 
         with self.get_connection() as conn:
+            for eid in filter(None, (subject_entity_id, object_entity_id)):
+                if not conn.execute(
+                    "SELECT 1 FROM entities WHERE id = ? AND workspace_id = ?;", (eid, workspace_id)
+                ).fetchone():
+                    raise NotFoundError(f"Entity {eid} not found in workspace {workspace_id}")
+            for evid in evidence_ids or []:
+                if not conn.execute(
+                    "SELECT 1 FROM evidence_artifacts WHERE id = ? AND workspace_id = ?;", (evid, workspace_id)
+                ).fetchone():
+                    raise NotFoundError(f"Evidence {evid} not found in workspace {workspace_id}")
             conn.execute(
                 """
                 INSERT INTO claims (
@@ -837,12 +926,15 @@ class DatabaseManager:
             row = cur.fetchone()
             if not row:
                 return None
-            res = dict(row)
-            res["attributes"] = json.loads(res.pop("attributes_json"))
-            # Fetch attached evidence IDs
-            ev_cur = conn.execute("SELECT evidence_id FROM claim_evidence WHERE claim_id = ?;", (claim_id,))
-            res["evidence_ids"] = [r["evidence_id"] for r in ev_cur.fetchall()]
-            return res
+            return self._claim_from_row(conn, row)
+
+    @staticmethod
+    def _claim_from_row(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
+        res = dict(row)
+        res["attributes"] = json.loads(res.pop("attributes_json"))
+        ev_cur = conn.execute("SELECT evidence_id FROM claim_evidence WHERE claim_id = ?;", (res["id"],))
+        res["evidence_ids"] = [r["evidence_id"] for r in ev_cur.fetchall()]
+        return res
 
     def list_claims(
         self,
@@ -853,7 +945,7 @@ class DatabaseManager:
         object_id: Optional[str] = None,
         limit: int = 1000,
     ) -> List[Dict[str, Any]]:
-        query = "SELECT id FROM claims WHERE workspace_id = ?"
+        query = "SELECT * FROM claims WHERE workspace_id = ?"
         params: List[Any] = [workspace_id]
 
         if epistemic_status:
@@ -878,8 +970,7 @@ class DatabaseManager:
 
         with self.get_connection() as conn:
             cur = conn.execute(query, params)
-            ids = [r["id"] for r in cur.fetchall()]
-        return [self.get_claim(cid) for cid in ids if cid]
+            return [self._claim_from_row(conn, r) for r in cur.fetchall()]
 
     # -------------------------------------------------------------------------
     # Evidence Artifacts
@@ -902,8 +993,6 @@ class DatabaseManager:
         response_headers: Optional[Dict[str, str]] = None,
         simhash_64: str = "0000000000000000",
     ) -> Dict[str, Any]:
-        import hashlib
-        import uuid
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         payload_str = json.dumps(raw_payload, sort_keys=True)
@@ -943,30 +1032,41 @@ class DatabaseManager:
             row = cur.fetchone()
             if not row:
                 return None
-            res = dict(row)
-            res["raw_payload"] = json.loads(res.pop("raw_payload_json"))
-            res["response_headers"] = json.loads(res.pop("response_headers_json"))
-            return res
+            return self._evidence_from_row(row)
+
+    @staticmethod
+    def _evidence_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+        res = dict(row)
+        res["raw_payload"] = json.loads(res.pop("raw_payload_json"))
+        res["response_headers"] = json.loads(res.pop("response_headers_json"))
+        return res
 
     def list_evidence(self, workspace_id: str, limit: int = 500) -> List[Dict[str, Any]]:
         with self.get_connection() as conn:
             cur = conn.execute(
-                "SELECT id FROM evidence_artifacts WHERE workspace_id = ? ORDER BY observed_at DESC LIMIT ?;",
+                "SELECT * FROM evidence_artifacts WHERE workspace_id = ? ORDER BY observed_at DESC LIMIT ?;",
                 (workspace_id, limit),
             )
-            ids = [r["id"] for r in cur.fetchall()]
-        return [self.get_evidence(eid) for eid in ids if eid]
+            return [self._evidence_from_row(r) for r in cur.fetchall()]
 
     # -------------------------------------------------------------------------
     # Full-Text Search (FTS5 BM25)
     # -------------------------------------------------------------------------
 
     def search_fts(self, workspace_id: str, query_str: str, limit: int = 50) -> List[Dict[str, Any]]:
-        clean_q = "".join(c for c in query_str if c.isalnum() or c in " -_.:/@").strip()
-        if not clean_q:
+        # Each term is quoted, so FTS5 operators in user input are treated as plain text.
+        terms = [t for t in re.findall(r"[\w.\-:/@]+", query_str) if any(c.isalnum() for c in t)][:32]
+        if not terms:
             return []
 
-        fts_query = f'"{clean_q}"*'
+        rows = self._fts_match(workspace_id, " ".join(f'"{t}"*' for t in terms), limit)
+        if not rows and len(terms) > 1:
+            # Natural-language questions rarely match on every word; rank partial matches instead.
+            keywords = [t for t in terms if len(t) > 3 and t.lower() not in FTS_STOPWORDS] or terms
+            rows = self._fts_match(workspace_id, " OR ".join(f'"{t}"*' for t in keywords), limit)
+        return rows
+
+    def _fts_match(self, workspace_id: str, fts_query: str, limit: int) -> List[Dict[str, Any]]:
         with self.get_connection() as conn:
             cur = conn.execute(
                 """
@@ -987,7 +1087,6 @@ class DatabaseManager:
     def append_audit_log(
         self, action: str, details: str, workspace_id: str = "", actor: str = "local_analyst"
     ) -> Dict[str, Any]:
-        import uuid
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         entry_id = f"aud_{uuid.uuid4().hex[:12]}"
 
@@ -1025,14 +1124,20 @@ class DatabaseManager:
         }
 
     def get_audit_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Returns the newest `limit` entries in chronological order."""
         with self.get_connection() as conn:
-            cur = conn.execute("SELECT * FROM audit_logs ORDER BY seq_no ASC LIMIT ?;", (limit,))
-            return [dict(r) for r in cur.fetchall()]
+            cur = conn.execute("SELECT * FROM audit_logs ORDER BY seq_no DESC LIMIT ?;", (limit,))
+            return [dict(r) for r in reversed(cur.fetchall())]
+
+    def audit_log_status(self) -> Tuple[bool, int, str]:
+        """Verifies the whole hash chain and explains the result."""
+        with self.get_connection() as conn:
+            entries = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY seq_no ASC;")]
+        return HashChainedAuditLogger.verify_chain(entries)
 
     def verify_audit_log(self) -> Tuple[bool, int]:
         """Cryptographically verifies the SHA-256 audit log hash chain."""
-        entries = self.get_audit_logs(limit=1000)
-        valid, count, _ = HashChainedAuditLogger.verify_chain(entries)
+        valid, count, _ = self.audit_log_status()
         return valid, count
 
     # -------------------------------------------------------------------------
@@ -1051,7 +1156,11 @@ class DatabaseManager:
                     r["masked_api_key"] = vault.mask_key(plain)
                 else:
                     r["masked_api_key"] = ""
+                r["implemented"] = r["connector_id"] in IMPLEMENTED_CONNECTORS
             return rows
+
+    def get_connector(self, connector_id: str) -> Optional[Dict[str, Any]]:
+        return next((c for c in self.get_connectors() if c["connector_id"] == connector_id), None)
 
     def update_connector(
         self,
@@ -1113,7 +1222,6 @@ class DatabaseManager:
     def create_task(
         self, workspace_id: str, connector_id: str, target_query: str, target_type: str = "AUTO", pivot_depth: int = 0
     ) -> Dict[str, Any]:
-        import uuid
         task_id = f"task_{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self.get_connection() as conn:
@@ -1190,7 +1298,6 @@ class DatabaseManager:
         citation_audit: Optional[Dict[str, Any]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        import uuid
         rep_id = f"rep_{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         cite_json = json.dumps(citation_audit or {})
@@ -1281,6 +1388,7 @@ class DatabaseManager:
                 "is_reverted": bool(row_dict["is_reverted"]),
                 "merged_at": row_dict["merged_at"],
                 "reverted_at": row_dict["reverted_at"],
+                "merge_context": json.loads(row_dict.get("merge_context_json") or "{}"),
             }
 
     def insert_merge_ledger_record(
@@ -1340,20 +1448,24 @@ class DatabaseManager:
             return 0
         rows = []
         for t in tracks:
+            metadata = dict(t.get("metadata_json") or t.get("metadata") or {})
+            for key in ("display_label", "callsign_or_name", "source_network"):
+                if t.get(key):
+                    metadata.setdefault(key, t[key])
             rows.append((
                 t.get("track_id") or f"trk_{uuid.uuid4().hex[:12]}",
                 t.get("entity_id"),
                 t.get("layer_type", "UNKNOWN"),
                 float(t.get("lat", 0.0)),
                 float(t.get("lon", 0.0)),
-                float(t.get("altitude_m", 0.0)),
-                float(t.get("velocity_mps", 0.0)),
-                float(t.get("heading_deg", 0.0)),
+                float(t.get("altitude_m") or 0.0),
+                float(t.get("velocity_mps") or 0.0),
+                float(t.get("heading_deg") or 0.0),
                 t.get("telemetry_status", "LIVE"),
                 1 if t.get("is_sanctioned") else 0,
                 1 if t.get("is_military") else 0,
                 t.get("squawk"),
-                json.dumps(t.get("metadata_json") or (t.get("metadata") or {})),
+                json.dumps(metadata),
                 t.get("observed_at") or datetime.datetime.now(datetime.timezone.utc).isoformat(),
             ))
         with self.get_connection() as conn:
@@ -1376,7 +1488,9 @@ class DatabaseManager:
         until_iso: Optional[str] = None,
         bbox: Optional[Tuple[float, float, float, float]] = None,
         limit: int = 2000,
+        latest_only: bool = False,
     ) -> List[Dict[str, Any]]:
+        """Returns position reports, newest first. `latest_only` keeps one row per asset."""
         query = "SELECT * FROM geo_tracks WHERE 1=1"
         params: List[Any] = []
 
@@ -1398,6 +1512,13 @@ class DatabaseManager:
             query += " AND lat >= ? AND lat <= ? AND lon >= ? AND lon <= ?"
             params.extend([min_lat, max_lat, min_lon, max_lon])
 
+        if latest_only:
+            query = f"""
+                SELECT * FROM (
+                    SELECT t.*, ROW_NUMBER() OVER (
+                        PARTITION BY COALESCE(entity_id, track_id) ORDER BY observed_at DESC
+                    ) AS recency FROM ({query}) t
+                ) WHERE recency = 1"""
         query += " ORDER BY observed_at DESC LIMIT ?"
         params.append(limit)
 
@@ -1409,8 +1530,60 @@ class DatabaseManager:
                 d["metadata"] = json.loads(d.get("metadata_json") or "{}")
                 d["is_sanctioned"] = bool(d["is_sanctioned"])
                 d["is_military"] = bool(d["is_military"])
+                d.pop("recency", None)
+                meta = d["metadata"]
+                name = next(
+                    (meta[k] for k in ("callsign_or_name", "callsign", "vessel_name", "sat_name", "title", "road_or_area", "name") if meta.get(k)),
+                    None,
+                )
+                d["callsign_or_name"] = name or d["entity_id"]
+                d["display_label"] = meta.get("display_label") or d["callsign_or_name"]
+                d["speed_kts"] = round((d["velocity_mps"] or 0.0) * 1.943844, 1)
+                d["heading"] = d["heading_deg"]
                 results.append(d)
         return results
+
+    def track_entity_ids(self, since_iso: str) -> Set[str]:
+        """Assets with at least one position report since the given time."""
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT DISTINCT entity_id FROM geo_tracks WHERE observed_at >= ?;", (since_iso,))
+            return {r["entity_id"] for r in rows if r["entity_id"]}
+
+    def recent_vessel_pairs(self, since_iso: str) -> List[Dict[str, Any]]:
+        """The two newest live reports of every vessel that reported since the given time."""
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY observed_at DESC) AS recency
+                    FROM geo_tracks
+                    WHERE layer_type = 'VESSEL' AND telemetry_status = 'LIVE' AND entity_id IN (
+                        SELECT entity_id FROM geo_tracks
+                        WHERE layer_type = 'VESSEL' AND telemetry_status = 'LIVE' AND observed_at >= ?
+                    )
+                ) WHERE recency <= 2;
+                """,
+                (since_iso,),
+            ).fetchall()
+        return [{**dict(r), "metadata": json.loads(r["metadata_json"] or "{}")} for r in rows]
+
+    def live_vessel_reports_between(self, start_iso: str, end_iso: str) -> int:
+        with self.get_connection() as conn:
+            return conn.execute(
+                """
+                SELECT COUNT(*) FROM geo_tracks
+                WHERE layer_type = 'VESSEL' AND telemetry_status = 'LIVE' AND observed_at > ? AND observed_at < ?;
+                """,
+                (start_iso, end_iso),
+            ).fetchone()[0]
+
+    def prune_geo_tracks(self, keep_days: int) -> int:
+        """Deletes position reports older than `keep_days`. Zero or less keeps everything."""
+        if keep_days <= 0:
+            return 0
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep_days)
+        with self.get_connection() as conn:
+            return conn.execute("DELETE FROM geo_tracks WHERE observed_at < ?;", (cutoff.isoformat(),)).rowcount
 
     # =========================================================================
     # V3.0 SANCTIONS INDEX METHODS
@@ -1445,6 +1618,16 @@ class DatabaseManager:
                 rows,
             )
         return len(rows)
+
+    def replace_sanctions(self, records: List[Dict[str, Any]]) -> int:
+        """Replaces the whole index, so delisted and sample records do not linger."""
+        with self.get_connection() as conn:
+            conn.execute("DELETE FROM sanctions_index;")
+        return self.upsert_sanctions_batch(records)
+
+    def count_sanctions(self) -> int:
+        with self.get_connection() as conn:
+            return conn.execute("SELECT COUNT(*) FROM sanctions_index;").fetchone()[0]
 
     def match_sanction(
         self,
@@ -1569,9 +1752,16 @@ class DatabaseManager:
 
     def get_latest_sweep_run(self) -> Optional[Dict[str, Any]]:
         with self.get_connection() as conn:
-            cur = conn.execute("SELECT * FROM sweep_runs ORDER BY started_at DESC LIMIT 1;")
+            cur = conn.execute("SELECT * FROM sweep_runs WHERE status = 'COMPLETED' ORDER BY started_at DESC LIMIT 1;")
             row = cur.fetchone()
             return dict(row) if row else None
+
+    def fail_sweep_run(self, sweep_id: str) -> None:
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE sweep_runs SET status = 'FAILED', completed_at = ? WHERE sweep_id = ?;", (now, sweep_id)
+            )
 
     def get_sweep_run(self, sweep_id: str) -> Optional[Dict[str, Any]]:
         with self.get_connection() as conn:
@@ -1647,6 +1837,14 @@ class DatabaseManager:
                 z["is_active"] = bool(z["is_active"])
                 zones.append(z)
             return zones
+
+    def swap_geofence_presence(self, inside: Set[Tuple[str, str]]) -> Set[Tuple[str, str]]:
+        """Stores the current (geofence_id, entity_id) pairs and returns the ones that are new."""
+        with self.get_connection() as conn:
+            before = {(r["geofence_id"], r["entity_id"]) for r in conn.execute("SELECT * FROM geofence_presence;")}
+            conn.execute("DELETE FROM geofence_presence;")
+            conn.executemany("INSERT INTO geofence_presence (geofence_id, entity_id) VALUES (?, ?);", sorted(inside))
+        return inside - before
 
     def delete_geofence(self, geofence_id: str) -> bool:
         with self.get_connection() as conn:
@@ -1777,6 +1975,15 @@ class DatabaseManager:
                 ),
             )
         return gallery_id
+
+    def purge_expired_faces(self) -> int:
+        """Deletes biometric templates whose consent period has ended."""
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            removed = conn.execute("DELETE FROM consented_face_gallery WHERE expires_at <= ?;", (now,)).rowcount
+        if removed:
+            self.append_audit_log("CONSENT_GALLERY_EXPIRED", f"Deleted {removed} expired gallery template(s)")
+        return removed
 
     def list_consented_faces(self, non_expired_only: bool = True) -> List[Dict[str, Any]]:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()

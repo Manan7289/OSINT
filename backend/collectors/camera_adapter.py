@@ -1,8 +1,7 @@
 """backend/collectors/camera_adapter.py - Public Traffic & Weather Camera Aggregator.
 
-Argos Atlas and God's Eye View-style public camera intelligence.
-Aggregates official DOT (Caltrans, TxDOT, 511) live CCTV endpoints, municipal cams,
-and verified international port surveillance nodes into CAMERA entities and geo_tracks.
+Reads the Caltrans District 7 public CCTV index and adds a small bundled list of sample
+camera locations. Only Caltrans index entries are reported as live.
 """
 
 from __future__ import annotations
@@ -12,9 +11,8 @@ import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import urllib.request
-import urllib.error
 
+from backend.collectors.feed_client import fetch_json, is_offline, normalize_records
 from backend.core.database import DatabaseManager, db
 from backend.core.security import CircuitBreaker
 
@@ -40,37 +38,29 @@ class CameraAdapter:
         tracks: List[Dict[str, Any]] = []
 
         # 1. Try Caltrans D7 JSON if circuit allows
-        if self.circuit_breaker.allow_request("caltrans_cctv"):
+        if not is_offline(self.db) and self.circuit_breaker.allow_request("caltrans_cctv"):
             try:
-                req = urllib.request.Request(
-                    CALTRANS_D7_URL,
-                    headers={"User-Agent": "LocalOSINT/3.0"}
+                records = fetch_json(CALTRANS_D7_URL, timeout=5.0).get("data") or []
+                tracks = normalize_records(
+                    (rec.get("cctv") or {} for rec in records[:max_results]), self._normalize_caltrans_cam
                 )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    if resp.status == 200:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        records = data.get("data", [])
-                        for rec in records[:max_results]:
-                            cctv = rec.get("cctv", {})
-                            t = self._normalize_caltrans_cam(cctv)
-                            if t:
-                                tracks.append(t)
-                        self.circuit_breaker.record_success("caltrans_cctv")
+                self.circuit_breaker.record_success("caltrans_cctv")
             except Exception as e:
                 logger.warning(f"Caltrans CCTV feed unreachable: {e}")
                 self.circuit_breaker.record_failure("caltrans_cctv")
 
-        # 2. Add verified curated global port & municipal cameras from bootstrap
+        # 2. Add the bundled sample locations
         if BOOTSTRAP_CAMERAS.exists():
             try:
                 with open(BOOTSTRAP_CAMERAS, "r", encoding="utf-8") as f:
                     bootstrap_cams = json.load(f)
-                    for b in bootstrap_cams:
-                        t = self._normalize_bootstrap_cam(b)
-                        if t:
-                            tracks.append(t)
+                    tracks.extend(normalize_records(bootstrap_cams, self._normalize_bootstrap_cam))
             except Exception as e:
                 logger.error(f"Error loading public cameras bootstrap sample: {e}")
+
+        if bbox:
+            min_lon, min_lat, max_lon, max_lat = bbox
+            tracks = [t for t in tracks if min_lat <= t["lat"] <= max_lat and min_lon <= t["lon"] <= max_lon]
 
         # Persist tracks into SQLite geo_tracks
         if tracks:
@@ -93,6 +83,7 @@ class CameraAdapter:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         return {
             "track_id": f"trk_{cam_id}",
+            "source_network": "Caltrans District 7",
             "entity_id": f"camera:{cam_id}",
             "layer_type": "CAMERA",
             "lat": float(lat),
@@ -120,6 +111,7 @@ class CameraAdapter:
 
         return {
             "track_id": f"boot_{cam_id}",
+            "source_network": "Bundled sample",
             "entity_id": f"camera:{cam_id}",
             "layer_type": "CAMERA",
             "lat": float(item.get("lat", 0.0)),
@@ -127,7 +119,7 @@ class CameraAdapter:
             "altitude_m": 0.0,
             "velocity_mps": 0.0,
             "heading_deg": float(item.get("heading_deg", 0.0)),
-            "telemetry_status": item.get("telemetry_status", "LIVE"),
+            "telemetry_status": "OFFLINE_BOOTSTRAP",
             "is_sanctioned": 0,
             "is_military": 0,
             "squawk": None,

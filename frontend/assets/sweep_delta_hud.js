@@ -39,10 +39,10 @@ class SweepDeltaHudEngine {
         card.className = 'geofence-card';
         card.innerHTML = `
           <div>
-            <div class="geofence-name">⬟ ${z.name}</div>
-            <div class="geofence-meta">Layers: ${(z.monitored_layers || []).join(', ')} | Min: ${z.min_severity}</div>
+            <div class="geofence-name">⬟ ${esc(z.name)}</div>
+            <div class="geofence-meta">Layers: ${esc((z.monitored_layers || []).join(', '))} | Severity: ${esc(z.min_severity)}</div>
           </div>
-          <button class="action-btn danger btn-delete-geofence" data-id="${z.geofence_id}" style="padding:2px 6px; font-size:10px; border-color:#EF4444; color:#FCA5A5;">
+          <button class="action-btn danger btn-delete-geofence" data-id="${esc(z.geofence_id)}" style="padding:2px 6px; font-size:10px; border-color:#EF4444; color:#FCA5A5;">
             Delete
           </button>
         `;
@@ -75,18 +75,19 @@ class SweepDeltaHudEngine {
     }
   }
 
+  /** The server runs the scheduled sweeps. The page only shows when the next one is due. */
   startAutoSweepTimer() {
-    this.secondsRemaining = 900;
+    this.autoSweep = null;
     const pill = document.getElementById('auto-sweep-pill');
     if (pill) {
       pill.addEventListener('click', async () => {
         try {
           const res = await fetch('/api/v1/sweeps/auto/toggle', { method: 'POST' });
           if (res.ok) {
-            const data = await res.json();
-            pill.classList.toggle('active', data.enabled);
+            this.autoSweep = await res.json();
+            this.renderAutoSweepTimer();
             if (window.app && window.app.showToast) {
-              window.app.showToast(`Auto-Sweeper ${data.enabled ? 'Enabled (15m cycle)' : 'Paused'}`, 'info');
+              window.app.showToast(`Scheduled sweeps ${this.autoSweep.enabled ? 'enabled (every 15 minutes)' : 'paused'}`, 'info');
             }
           }
         } catch (e) {
@@ -94,23 +95,41 @@ class SweepDeltaHudEngine {
         }
       });
     }
+    this.refreshAutoSweepStatus();
+    setInterval(() => this.renderAutoSweepTimer(), 1000);
+    setInterval(() => this.refreshAutoSweepStatus(), 60000);
+  }
 
-    setInterval(() => {
-      this.secondsRemaining--;
-      if (this.secondsRemaining <= 0) {
-        this.secondsRemaining = 900;
-        this.runSweepNow();
-      }
-      const mins = Math.floor(this.secondsRemaining / 60);
-      const secs = this.secondsRemaining % 60;
-      const timerReadout = document.getElementById('auto-sweep-timer-display');
-      if (timerReadout) {
-        timerReadout.textContent = `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-      }
-    }, 1000);
+  async refreshAutoSweepStatus() {
+    try {
+      const res = await fetch('/api/v1/sweeps/auto/status');
+      if (res.ok) this.autoSweep = await res.json();
+    } catch (e) {
+      this.autoSweep = null;
+    }
+    this.renderAutoSweepTimer();
+  }
+
+  renderAutoSweepTimer() {
+    const readout = document.getElementById('auto-sweep-countdown');
+    if (!readout) return;
+    document.getElementById('auto-sweep-pill')?.classList.toggle('active', Boolean(this.autoSweep?.enabled));
+    if (!this.autoSweep?.enabled || !this.autoSweep.next_sweep_at) {
+      readout.textContent = this.autoSweep && !this.autoSweep.enabled ? 'PAUSED' : '--:--';
+      return;
+    }
+    const left = Math.max(0, Math.round((new Date(this.autoSweep.next_sweep_at) - Date.now()) / 1000));
+    readout.textContent = `${String(Math.floor(left / 60)).padStart(2, '0')}:${String(left % 60).padStart(2, '0')}`;
   }
 
   bindTabSwitchers() {
+    [['btn-collapse-zone-2', 'zone-2-hud', 'collapsed-left'], ['btn-collapse-zone-4', 'zone-4-hud', 'collapsed-right']]
+      .forEach(([buttonId, panelId, className]) => {
+        const button = document.getElementById(buttonId);
+        const panel = document.getElementById(panelId);
+        if (button && panel) button.addEventListener('click', () => panel.classList.toggle(className));
+      });
+
     document.querySelectorAll('.panel-tab-btn').forEach(btn => {
       btn.addEventListener('click', (e) => {
         const tab = e.target.getAttribute('data-tab');
@@ -197,8 +216,10 @@ class SweepDeltaHudEngine {
           window.globeMap.fetchLayers();
         }
         if (window.app && window.app.showToast) {
-          window.app.showToast(`Sweep completed: ${data.deltas?.length || 0} deltas detected. Tension: ${data.escalation_score}/100`, 'success');
+          window.app.showToast(`Sweep completed: ${data.deltas_count || 0} changes detected. Tension: ${data.escalation_score}/100`, 'success');
         }
+      } else {
+        throw new Error(`HTTP ${res.status}`);
       }
     } catch (e) {
       console.error("Error running sweep:", e);
@@ -232,8 +253,8 @@ class SweepDeltaHudEngine {
     if (statsEl) {
       statsEl.innerHTML = `
         <div style="display:flex; justify-content:space-between; font-size:11px; margin-bottom:4px;">
-          <span>Sweep ID: <code>${sweepData.sweep_id ? sweepData.sweep_id.substring(0, 16) : 'N/A'}...</code></span>
-          <span>Sources: ${sweepData.sources_succeeded || sweepData.stats?.sources_succeeded || 5}</span>
+          <span>Sweep ID: <code>${esc((sweepData.sweep_id || 'N/A').substring(0, 16))}...</code></span>
+          <span>Live sources: ${Number(sweepData.sources_succeeded ?? 0)}/${Number(sweepData.sources_polled ?? 0)}</span>
         </div>
         <div style="font-size:10px; color:var(--text-muted);">
           New Entities: ${sweepData.new_entities_count || sweepData.stats?.new_entities_count || 0} | 
@@ -251,28 +272,26 @@ class SweepDeltaHudEngine {
     const deltas = sweepData.deltas || [];
 
     if (deltas.length === 0) {
-      deltasContainer.innerHTML = '<div style="color:var(--text-dim); text-align:center; padding:15px;">No active delta shifts detected in this sweep cycle.</div>';
+      deltasContainer.innerHTML = '<div style="color:var(--text-dim); text-align:center; padding:15px;">Nothing changed in this sweep.</div>';
       return;
     }
 
     deltas.forEach(d => {
       const card = document.createElement('div');
-      card.className = `delta-card ${d.severity || 'MEDIUM'}`;
+      card.className = 'delta-card';
+      card.classList.add(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'].includes(d.severity) ? d.severity : 'MEDIUM');
       card.innerHTML = `
         <div class="delta-header">
-          <span class="delta-type">${d.delta_type}</span>
-          <span class="delta-time">${d.created_at ? d.created_at.substring(11, 16) : 'Just now'}</span>
+          <span class="delta-type">${esc(d.delta_type)}</span>
+          <span class="delta-time">${esc((d.created_at || '').substring(11, 16) || 'Just now')}</span>
         </div>
-        <div class="delta-title">${d.title}</div>
-        <div class="delta-desc">${d.description}</div>
+        <div class="delta-title">${esc(d.title)}</div>
+        <div class="delta-desc">${esc(d.description)}</div>
       `;
 
       card.addEventListener('click', () => {
         if (d.lat != null && d.lon != null && window.globeMap) {
           window.globeMap.flyToCoords(d.lat, d.lon, 9);
-        }
-        if (d.entity_id && window.app && window.app.fetchAndSelectEntity) {
-          window.app.fetchAndSelectEntity(d.entity_id);
         }
       });
 
@@ -287,6 +306,9 @@ class SweepDeltaHudEngine {
         this.toggleGeofenceDrawMode();
       });
     }
+
+    const btnRefresh = document.getElementById('btn-refresh-geofences');
+    if (btnRefresh) btnRefresh.addEventListener('click', () => this.fetchAndRenderGeofencesList());
 
     const btnSaveGeofence = document.getElementById('btn-save-geofence');
     if (btnSaveGeofence) {
@@ -320,7 +342,7 @@ class SweepDeltaHudEngine {
     if (this.isDrawingGeofence) {
       if (btnDraw) {
         btnDraw.classList.add('primary');
-        btnDraw.textContent = 'Click Map Vertices (Double-Click Done)';
+        btnDraw.textContent = 'Click Map Vertices (Double-Click When Done)';
       }
       this.drawingPoints = [];
       window.globeMap.map2D.on('click', this.onMapClickForGeofence, this);
@@ -399,8 +421,11 @@ class SweepDeltaHudEngine {
           window.globeMap.fetchAndRenderGeofences();
         }
         if (window.app && window.app.showToast) {
-          window.app.showToast(`Geofence '${name}' saved and actively monitored!`, 'success');
+          window.app.showToast(`Geofence '${name}' saved. It is checked at every sweep.`, 'success');
         }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (window.app) window.app.showToast(`Geofence not saved: ${typeof err.detail === 'string' ? err.detail : 'invalid input'}`, 'error');
       }
     } catch (e) {
       console.error("Error saving geofence:", e);

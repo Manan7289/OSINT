@@ -54,12 +54,9 @@ if not exist ".env" (
         copy .env.example .env >nul
     ) else (
         echo # LocalOSINT v3.0 Runtime Environment Configuration > .env
-        echo HOST=127.0.0.1 >> .env
-        echo PORT=8000 >> .env
-        echo OPSEC_MODE=STANDARD >> .env
+        echo LOCALOSINT_HOST=127.0.0.1 >> .env
+        echo LOCALOSINT_PORT=8000 >> .env
         echo OFFLINE_MODE=false >> .env
-        echo AI_PROVIDER=local_graphrag >> .env
-        echo LOG_LEVEL=INFO >> .env
     )
     echo [OK] .env configuration file initialized.
 )

@@ -1,27 +1,23 @@
-"""backend/ai/assistant.py - GraphRAG Subgraph Compiler, Ollama Client & Post-Generation Citation Validator.
+"""backend/ai/assistant.py - Builds cited reports and sweep briefings from stored data.
 
-M08: Hybrid RRF Search (FTS5 BM25 + INT8 Vectors) & GraphRAG Citation Validator.
+Everything here is template based. No language model is called: the report lists the claims
+connected to the records that match the query, and each claim keeps its evidence ids.
 """
 
 from __future__ import annotations
 
 import datetime
-import json
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set
 
-import urllib.request
-import urllib.error
-
-from backend.ai.search_rrf import hybrid_search_engine
-from backend.core.database import DatabaseManager, db
-from backend.core.graph_analytics import graph_engine
+from backend.ai.search_rrf import HybridRRFSearchEngine
+from backend.core.database import DatabaseManager, NotFoundError, db
 
 
 def validate_citation_entailment(
     text: str, valid_evidence_ids: Set[str]
 ) -> Dict[str, Any]:
-    """Validates every [ev_xxxx] citation in the generated response against workspace evidence artifacts."""
+    """Checks that every [ev_xxxx] citation refers to existing evidence (not that it supports the text)."""
     pattern = re.compile(r"\[(ev_[a-zA-Z0-9_-]+)\]")
     found_citations = pattern.findall(text)
 
@@ -45,82 +41,8 @@ def validate_citation_entailment(
     }
 
 
-def validate_citations(
-    text: str, valid_citation_ids: Set[str] | list[str]
-) -> Tuple[bool, str, Dict[str, Any]]:
-    """Strict Citation Enforcement Validator.
-    Every factual sentence must carry a valid [ev_...], [PROV:...], or [DELTA:...] citation.
-    Any uncited or hallucinated factual claim is stripped.
-    Enforces is_valid = (valid_ratio == 1.0 and len(stripped_sentences) == 0).
-    """
-    valid_set = set(valid_citation_ids)
-    pattern = re.compile(r"\[([a-zA-Z0-9_:-]+)\]")
-
-    valid_citations = []
-    hallucinated_citations = []
-    stripped_sentences = []
-    preserved_sentences = []
-
-    lines = text.split("\n")
-    for line in lines:
-        stripped_line = line.strip()
-        if not stripped_line:
-            preserved_sentences.append(line)
-            continue
-
-        # Headers, divider, italics notes
-        if stripped_line.startswith("#") or (stripped_line.startswith("*") and not stripped_line.startswith("*-")):
-            preserved_sentences.append(line)
-            continue
-
-        raw_cites = pattern.findall(line)
-        # Filter to citation identifiers (ev_*, PROV:*, DELTA:*)
-        cites = [
-            c for c in raw_cites
-            if c.startswith("ev_") or c.startswith("PROV:") or c.startswith("DELTA:")
-        ]
-
-        if not cites:
-            # Bullet point or factual sentence without citation
-            if stripped_line.startswith("- ") or len(stripped_line.split()) > 4:
-                stripped_sentences.append(line)
-                continue
-            else:
-                preserved_sentences.append(line)
-                continue
-
-        line_has_hallucination = False
-        for c in cites:
-            if c in valid_set or c.endswith(":none"):
-                valid_citations.append(c)
-            else:
-                hallucinated_citations.append(c)
-                line_has_hallucination = True
-
-        if line_has_hallucination:
-            stripped_sentences.append(line)
-        else:
-            preserved_sentences.append(line)
-
-    total_found = len(valid_citations) + len(hallucinated_citations)
-    valid_ratio = (len(valid_citations) / total_found) if total_found > 0 else (1.0 if not stripped_sentences else 0.0)
-    is_valid = (valid_ratio == 1.0 and len(stripped_sentences) == 0)
-    cleaned_text = "\n".join(preserved_sentences)
-
-    audit = {
-        "is_valid": is_valid,
-        "valid_ratio": round(valid_ratio, 4),
-        "total_citations": total_found,
-        "valid_citations": sorted(list(set(valid_citations))),
-        "hallucinated_citations": sorted(list(set(hallucinated_citations))),
-        "stripped_sentences_count": len(stripped_sentences),
-        "stripped_sentences": stripped_sentences,
-    }
-    return is_valid, cleaned_text, audit
-
-
 class GraphRAGAssistant:
-    """Deterministic GraphRAG Subgraph Compiler with optional local Ollama LLM integration."""
+    """Compiles deterministic Markdown reports from the claims graph."""
 
     def __init__(self, database: DatabaseManager = db) -> None:
         self.db = database
@@ -130,13 +52,16 @@ class GraphRAGAssistant:
     ) -> Dict[str, Any]:
         """Compiles an epistemically stratified intelligence synthesis from local subgraph knowledge."""
         # 1. Retrieve top matching entities and evidence via Hybrid RRF Search
-        search_results = hybrid_search_engine.hybrid_search(
+        search_results = HybridRRFSearchEngine(self.db).hybrid_search(
             workspace_id=workspace_id, query=query, mode="hybrid_rrf", limit=10
         )
         seed_entity_ids: Set[str] = set()
+        seed_evidence_ids: Set[str] = set()
         for res in search_results:
             if res.get("record_kind") == "ENTITY":
                 seed_entity_ids.add(res["record_id"])
+            else:
+                seed_evidence_ids.add(res["record_id"])
 
         # 2. Extract active claims involving seed entities
         claims = self.db.list_claims(workspace_id=workspace_id, limit=500)
@@ -144,7 +69,7 @@ class GraphRAGAssistant:
         for clm in claims:
             s_id = clm.get("subject_entity_id")
             o_id = clm.get("object_entity_id")
-            if s_id in seed_entity_ids or o_id in seed_entity_ids or not seed_entity_ids:
+            if s_id in seed_entity_ids or o_id in seed_entity_ids or seed_evidence_ids.intersection(clm.get("evidence_ids", [])):
                 seed_claims.append(clm)
 
         # 3. Categorize claims by epistemic status
@@ -214,12 +139,12 @@ class GraphRAGAssistant:
                     f"- `[{eid}]` **{ev['source_name']}** ({ev['upstream_lineage_family']}) — *\"{ev['title']}\"* [Admiralty: {ev['admiralty_reliability']}{ev['admiralty_credibility']}]"
                 )
         else:
-            sections.append("*No cryptographic evidence records attached.*")
+            sections.append("*No evidence records attached.*")
 
         markdown_output = "\n".join(sections)
 
         # Validate citation entailment
-        all_ws_evidence = {e["id"] for e in self.db.list_evidence(workspace_id=workspace_id)}
+        all_ws_evidence = {e["id"] for e in self.db.list_evidence(workspace_id=workspace_id, limit=100000)}
         audit = validate_citation_entailment(markdown_output, all_ws_evidence)
 
         return {
@@ -260,7 +185,7 @@ class GraphRAGAssistant:
     def generate_sweep_briefing(self, sweep_id: str = "latest") -> Dict[str, Any]:
         """Synthesizes top deltas, sanctions matches, and geofence breaches into an executive Markdown SitRep."""
         if sweep_id == "latest":
-            latest_run = self.db.get_latest_sweep_run() if hasattr(self.db, "get_latest_sweep_run") else None
+            latest_run = self.db.get_latest_sweep_run()
             if not latest_run:
                 return {
                     "sweep_id": "none",
@@ -272,11 +197,11 @@ class GraphRAGAssistant:
             sweep_id = latest_run["sweep_id"]
             run_data = latest_run
         else:
-            run_data = self.db.get_sweep_run(sweep_id) if hasattr(self.db, "get_sweep_run") else {}
+            run_data = self.db.get_sweep_run(sweep_id)
             if not run_data:
-                run_data = self.db.get_latest_sweep_run() if hasattr(self.db, "get_latest_sweep_run") else {}
+                raise NotFoundError(f"Sweep '{sweep_id}' not found")
 
-        deltas = self.db.get_sweep_deltas(sweep_id) if hasattr(self.db, "get_sweep_deltas") else []
+        deltas = self.db.get_sweep_deltas(sweep_id)
 
         sanctions = [d for d in deltas if d.get("delta_type") == "SANCTION_MATCH_DETECTED"]
         geofences = [d for d in deltas if d.get("delta_type") == "ENTERED_GEOFENCE"]
@@ -304,21 +229,21 @@ class GraphRAGAssistant:
             for g in geofences[:5]:
                 lines.append(f"- **[GEOFENCE BREACH]** {g['title']}: {g['description']} [DELTA:{g['delta_id']}]")
         else:
-            lines.append("- All monitored watch-zones reported zero unauthorized asset intrusions. [DELTA:none]")
+            lines.append("- No asset entered an active geofence in this sweep. [DELTA:none]")
 
         lines.append("\n### 3. Kinetic & Hazard Escalations")
         if escalations:
             for e in escalations[:5]:
                 lines.append(f"- **[ESCALATION]** {e['title']}: {e['description']} [DELTA:{e['delta_id']}]")
         else:
-            lines.append("- Seismic, thermal anomaly, and aviation transponder severity indices remain within baseline. [DELTA:none]")
+            lines.append("- No emergency squawk or earthquake of magnitude 5.5 or more in this sweep. [DELTA:none]")
 
         lines.append("\n### 4. Newly Ingested Intelligence Signals")
         if new_entities:
             for n in new_entities[:6]:
                 lines.append(f"- **[NEW ASSET]** {n['title']}: {n['description']} [DELTA:{n['delta_id']}]")
         else:
-            lines.append("- Zero newly emerged novel entities in this collection cycle. [DELTA:none]")
+            lines.append("- No new assets in this sweep. [DELTA:none]")
 
         briefing_md = "\n".join(lines)
         return {

@@ -13,8 +13,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from backend.core.database import DatabaseManager, db
-from backend.core.ontology import canonicalize_entity
+from backend.core.database import ConflictError, DatabaseManager, NotFoundError, db
 from backend.core.provenance_fusion import cumulative_fusion
 
 
@@ -247,6 +246,8 @@ class EntityResolutionEngine:
                 (workspace_id,),
             )
             rows = cur.fetchall()
+            active_ids = {r["id"] for r in rows}
+            pairs = {p for p in pairs if p[0] in active_ids and p[1] in active_ids}
             n = len(rows)
             for i in range(n):
                 r_i = rows[i]
@@ -391,8 +392,8 @@ class EntityResolutionEngine:
 
         primary = self.db.get_entity(primary_entity_id)
         duplicate = self.db.get_entity(duplicate_entity_id)
-        if not primary or not duplicate:
-            raise ValueError("Primary or duplicate entity does not exist")
+        if not primary or not duplicate or {primary["workspace_id"], duplicate["workspace_id"]} != {workspace_id}:
+            raise NotFoundError("Primary or duplicate entity does not exist in this workspace")
 
         merge_id = f"mrg_{uuid.uuid4().hex[:12]}"
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -404,11 +405,11 @@ class EntityResolutionEngine:
         proj_p = fused_b + (0.50 * fused_u)
 
         # Merge properties, aliases, and tags
-        merged_props = dict(primary.get("properties", {}))
-        merged_props.update(duplicate.get("properties", {}))
+        # (the primary entity wins where both define a property)
+        merged_props = {**duplicate.get("properties", {}), **primary.get("properties", {})}
 
-        merged_aliases = list(set(primary.get("aliases", []) + duplicate.get("aliases", []) + [duplicate["display_label"]]))
-        merged_tags = list(set(primary.get("tags", []) + duplicate.get("tags", [])))
+        merged_aliases = list(dict.fromkeys(primary.get("aliases", []) + duplicate.get("aliases", []) + [duplicate["display_label"]]))
+        merged_tags = list(dict.fromkeys(primary.get("tags", []) + duplicate.get("tags", [])))
         total_sources = primary["independent_source_count"] + duplicate["independent_source_count"]
 
         repointed_claims: List[Dict[str, Any]] = []
@@ -450,6 +451,20 @@ class EntityResolutionEngine:
                 ),
             )
 
+            # Earlier merges into the duplicate now belong to the primary. Without this the
+            # foreign-key cascade below would delete their undo records.
+            earlier = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM entity_merge_ledger WHERE winner_entity_id = ?;", (duplicate_entity_id,)
+                )
+            ]
+            conn.execute(
+                "UPDATE entity_merge_ledger SET winner_entity_id = ? WHERE winner_entity_id = ?;",
+                (primary_entity_id, duplicate_entity_id),
+            )
+            merge_context = {"primary_before": primary, "repointed_merge_ids": earlier}
+
             # Record in entity_merge_ledger
             conn.execute(
                 """
@@ -457,19 +472,21 @@ class EntityResolutionEngine:
                     id, workspace_id, winner_entity_id, absorbed_entity_id,
                     absorbed_entity_snapshot_json, repointed_claims_json,
                     fellegi_sunter_log2_weight, match_probability,
-                    waterfall_explanation_json, is_reverted, merged_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?);
+                    waterfall_explanation_json, is_reverted, merged_at, merge_context_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);
                 """,
                 (
                     merge_id, workspace_id, primary_entity_id, duplicate_entity_id,
                     json.dumps(duplicate), json.dumps(repointed_claims),
                     log2_weight, match_probability, json.dumps(waterfall_factors or []),
-                    now,
+                    now, json.dumps(merge_context),
                 ),
             )
 
             # Delete duplicate entity (snapshot is safely stored in ledger)
             conn.execute("DELETE FROM entities WHERE id = ?;", (duplicate_entity_id,))
+            self.db.index_entity(conn, duplicate_entity_id)
+            self.db.index_entity(conn, primary_entity_id)
 
         self.db.append_audit_log(
             "ENTITY_MERGED",
@@ -486,19 +503,41 @@ class EntityResolutionEngine:
         }
 
     def unmerge_entity(self, workspace_id: str, merge_id: str) -> Dict[str, Any]:
-        """100% reversible unmerge: restores absorbed entity from snapshot and restores claims."""
+        """Reverses a merge: restores the absorbed entity, its claims, and the primary's prior state.
+
+        Merges into the same primary are undone newest first, because each one builds on the last.
+        """
         ledger_rec = self.db.get_merge_ledger_record(merge_id=merge_id, workspace_id=workspace_id)
         if not ledger_rec:
-            raise ValueError(f"Merge record {merge_id} not found")
+            raise NotFoundError(f"Merge record {merge_id} not found")
 
         if ledger_rec["is_reverted"]:
-            raise ValueError(f"Merge {merge_id} is already reverted")
+            raise ConflictError(f"Merge {merge_id} is already reverted")
 
         snap = ledger_rec["absorbed_entity_snapshot"]
         repointed = ledger_rec["repointed_claims"]
         abs_id = ledger_rec["absorbed_entity_id"]
+        winner_id = ledger_rec["winner_entity_id"]
+        context = ledger_rec["merge_context"]
 
         with self.db.get_connection() as conn:
+            later = conn.execute(
+                """
+                SELECT id FROM entity_merge_ledger
+                WHERE winner_entity_id = ? AND is_reverted = 0
+                  AND rowid > (SELECT rowid FROM entity_merge_ledger WHERE id = ?)
+                ORDER BY rowid DESC LIMIT 1;
+                """,
+                (winner_id, merge_id),
+            ).fetchone()
+            if later:
+                raise ConflictError(f"Undo the later merge {later['id']} first")
+            if conn.execute(
+                "SELECT 1 FROM entities WHERE workspace_id = ? AND ftm_schema = ? AND canonical_value = ?;",
+                (workspace_id, snap["ftm_schema"], snap["canonical_value"]),
+            ).fetchone():
+                raise ConflictError(f"'{snap['display_label']}' was observed again after the merge and already exists")
+
             # 1. Restore absorbed entity
             conn.execute(
                 """
@@ -533,8 +572,18 @@ class EntityResolutionEngine:
                 elif role == "object":
                     conn.execute("UPDATE claims SET object_entity_id = ? WHERE id = ?;", (orig_id, cid))
 
-        # 3. Mark merge record as reverted
-        self.db.revert_merge_ledger_record(merge_id=merge_id, workspace_id=workspace_id)
+            # 3. Restore the primary entity and the ownership of earlier merges
+            self._restore_primary(conn, winner_id, snap, context.get("primary_before"))
+            for earlier_id in context.get("repointed_merge_ids", []):
+                conn.execute("UPDATE entity_merge_ledger SET winner_entity_id = ? WHERE id = ?;", (abs_id, earlier_id))
+            self.db.index_entity(conn, abs_id)
+            self.db.index_entity(conn, winner_id)
+
+            # 4. Mark merge record as reverted
+            conn.execute(
+                "UPDATE entity_merge_ledger SET is_reverted = 1, reverted_at = ? WHERE id = ?;",
+                (datetime.datetime.now(datetime.timezone.utc).isoformat(), merge_id),
+            )
 
         self.db.append_audit_log(
             "ENTITY_UNMERGED",
@@ -547,6 +596,36 @@ class EntityResolutionEngine:
             "restored_entity": self.db.get_entity(abs_id),
             "status": "REVERTED",
         }
+
+    @staticmethod
+    def _restore_primary(conn: Any, winner_id: str, absorbed: Dict[str, Any], before: Optional[Dict[str, Any]]) -> None:
+        """Removes what the merge added to the primary, keeping anything observed since."""
+        row = conn.execute("SELECT * FROM entities WHERE id = ?;", (winner_id,)).fetchone()
+        if row is None or not before:  # merges recorded before this data was captured
+            return
+        props = json.loads(row["properties_json"])
+        for key, value in absorbed.get("properties", {}).items():
+            if key not in before["properties"] and props.get(key) == value:
+                del props[key]
+        added_aliases = set(absorbed.get("aliases", []) + [absorbed["display_label"]]) - set(before["aliases"])
+        added_tags = set(absorbed.get("tags", [])) - set(before["tags"])
+        conn.execute(
+            """
+            UPDATE entities SET
+                sl_belief = ?, sl_disbelief = ?, sl_uncertainty = ?, projected_probability = ?,
+                independent_source_count = MAX(1, independent_source_count - ?),
+                properties_json = ?, aliases_json = ?, tags_json = ?
+            WHERE id = ?;
+            """,
+            (
+                before["sl_belief"], before["sl_disbelief"], before["sl_uncertainty"], before["projected_probability"],
+                absorbed.get("independent_source_count", 1),
+                json.dumps(props),
+                json.dumps([a for a in json.loads(row["aliases_json"]) if a not in added_aliases]),
+                json.dumps([t for t in json.loads(row["tags_json"]) if t not in added_tags]),
+                winner_id,
+            ),
+        )
 
 
 # Singleton

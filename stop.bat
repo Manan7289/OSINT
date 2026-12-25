@@ -1,9 +1,9 @@
 @echo off
 setlocal
-title Stop LocalOSINT v2.0
+title Stop LocalOSINT v3.0
 
 echo ===============================================================================
-echo Stopping LocalOSINT v2.0 Processes
+echo Stopping LocalOSINT v3.0 Processes
 echo ===============================================================================
 echo.
 

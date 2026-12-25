@@ -95,12 +95,14 @@ class Timeline4DEngine {
   }
 
   handleSliderChange() {
+    if (!this.isHistorical) this.nowAnchor = new Date();
     this.isHistorical = this.currentOffsetMinutes < -1;
     this.updateReadout();
     this.debounceFetchReplay();
   }
 
   returnToLive() {
+    this.nowAnchor = new Date();
     this.isPlaying = false;
     this.stopPlaybackLoop();
     this.currentOffsetMinutes = 0;
@@ -141,7 +143,7 @@ class Timeline4DEngine {
       const res = await fetch(`/api/v1/geospatial/replay?timestamp_iso=${encodeURIComponent(targetIso)}&window_minutes=30`);
       if (res.ok) {
         const replayGeoJson = await res.json();
-        if (window.globeMap) {
+        if (window.globeMap && this.isHistorical) {
           window.globeMap.layersData = replayGeoJson;
           window.globeMap.renderLayers();
           window.globeMap.updateLayerCounters();
@@ -165,7 +167,7 @@ class Timeline4DEngine {
         badge.textContent = 'HISTORICAL REPLAY';
         badge.className = 'badge-telemetry historical';
       } else {
-        badge.textContent = 'LIVE TELEMETRY';
+        badge.textContent = 'LATEST DATA';
         badge.className = 'badge-telemetry live';
       }
     }
