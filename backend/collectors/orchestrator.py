@@ -24,6 +24,7 @@ from backend.core.config import rate_limiter, vault
 from backend.core.database import DatabaseManager, NotFoundError, db
 from backend.core.ontology import canonicalize_entity
 from backend.core.security import CircuitOpenError, OPSECGuard, circuit_breaker
+from backend.core.tls import tls_context
 from backend.nlp.extractor import extractor
 
 from backend.collectors.feed_client import is_offline
@@ -141,7 +142,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
 
     def __init__(self, inner: Optional[httpx.AsyncBaseTransport] = None) -> None:
         # No connection reuse: connections are keyed by address, and two sites can share one.
-        self._inner = inner or httpx.AsyncHTTPTransport(limits=httpx.Limits(max_keepalive_connections=0))
+        self._inner = inner or httpx.AsyncHTTPTransport(verify=tls_context(), limits=httpx.Limits(max_keepalive_connections=0))
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         hostname = request.url.host
@@ -251,7 +252,7 @@ class CollectorOrchestrator:
         if self._http_client is None or self._http_client.is_closed or self._client_loop is not loop:
             # A configured proxy does its own name resolution, so an address cannot be pinned through it.
             transport = None if urllib.request.getproxies() else PinnedTransport()
-            self._http_client = httpx.AsyncClient(timeout=15.0, follow_redirects=False, transport=transport)
+            self._http_client = httpx.AsyncClient(timeout=15.0, follow_redirects=False, transport=transport, verify=tls_context())
             self._client_loop = loop
         return self._http_client
 

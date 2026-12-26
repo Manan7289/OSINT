@@ -1,6 +1,15 @@
-# Design history
+# Documentation
 
-These documents were written while LocalOSINT was being planned. They describe intentions, not
+| File | Contents |
+|---|---|
+| [METHODOLOGY.md](METHODOLOGY.md) | Every score, colour and threshold |
+| [PROVIDERS.md](PROVIDERS.md) | Sources, their coverage, licences and keys |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How the parts work together |
+| [BENCHMARKS.md](BENCHMARKS.md) | Measurements before and after the redesign |
+
+## Design history
+
+The documents in the folders below were written while LocalOSINT was being planned. They describe intentions, not
 the current code: several technologies and features they mention were never built, or were built
 differently. The root `README.md` describes what exists.
 

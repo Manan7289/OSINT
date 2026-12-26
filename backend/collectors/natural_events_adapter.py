@@ -119,6 +119,9 @@ class NaturalEventsAdapter:
             return None
         latest_geom = geometry[-1]
         coords = latest_geom.get("coordinates", [])
+        if latest_geom.get("type", "Point") != "Point" and coords:
+            ring = coords[0]
+            coords = [sum(p[0] for p in ring) / len(ring), sum(p[1] for p in ring) / len(ring)]
         if len(coords) < 2:
             return None
         lon, lat = coords[0], coords[1]
@@ -129,7 +132,9 @@ class NaturalEventsAdapter:
         cat_title = categories[0].get("title", "Hazard") if categories else "Hazard"
         layer_type = "WILDFIRE" if "fire" in cat_title.lower() else "WEATHER"
 
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        # When the event was last observed, not when we downloaded it
+        observed = str(latest_geom.get("date") or "").replace("Z", "+00:00")
+        observed_at = datetime.datetime.fromisoformat(observed).astimezone(datetime.timezone.utc).isoformat()
         return {
             "track_id": f"trk_eonet_{ev_id}",
             "source_network": "NASA EONET",
@@ -150,7 +155,7 @@ class NaturalEventsAdapter:
                 "event_date": latest_geom.get("date"),
                 "severity": "MEDIUM",
             },
-            "observed_at": now,
+            "observed_at": observed_at,
         }
 
     def _normalize_bootstrap_event(self, item: dict) -> Optional[Dict[str, Any]]:

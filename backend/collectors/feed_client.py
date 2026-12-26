@@ -11,6 +11,7 @@ import zlib
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from backend.core import config
+from backend.core.tls import tls_context
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ def is_offline(database: Any) -> bool:
 def fetch_text(url: str, timeout: float = 8.0) -> str:
     """Downloads a feed, with a size cap that also applies after decompression."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.urlopen(request, timeout=timeout, context=tls_context()) as response:
         stream = gzip.GzipFile(fileobj=response) if response.headers.get("Content-Encoding") == "gzip" else response
         try:
             body = stream.read(MAX_FEED_BYTES + 1)

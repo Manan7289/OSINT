@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
+import re
 import shutil
 import subprocess
 import zipfile
@@ -172,6 +175,9 @@ def test_graph_node_belongs_to_its_workspace(client, ws):
 
 
 def test_layers_show_each_asset_once_and_label_samples(client):
+    with db.get_connection() as conn:  # other files store live vessels in the shared database
+        for table in ("geo_latest", "geo_tracks"):
+            conn.execute(f"DELETE FROM {table} WHERE layer_type = 'VESSEL';")
     client.post("/api/v1/sweeps/run")
     client.post("/api/v1/sweeps/run")
     features = [f["properties"] for f in client.get("/api/v1/geospatial/layers?layers=VESSEL").json()["features"]]
@@ -259,7 +265,10 @@ def test_frontend_scripts_parse():
         assert result.returncode == 0, result.stderr
 
 
-def test_cdn_scripts_are_pinned_and_verified():
+def test_no_code_from_the_internet_and_bundled_libraries_are_verified():
     html = (main.FRONTEND_DIR / "index.html").read_text("utf-8")
-    remote = [line for line in html.splitlines() if 'src="https://' in line]
-    assert remote and all("@" in line and 'integrity="sha' in line for line in remote)
+    assert not re.findall(r'(?:src|href)="(?:https?:)?//', html)
+    vendor = main.FRONTEND_DIR / "assets" / "vendor"
+    recorded = dict(re.findall(r"^\| (\S+\.(?:js|css)) .*`([A-Za-z0-9+/=]{64})` \|$", (vendor / "README.md").read_text("utf-8"), re.M))
+    present = {f.name: base64.b64encode(hashlib.sha384(f.read_bytes()).digest()).decode() for f in vendor.iterdir() if f.suffix in (".js", ".css")}
+    assert present and present == recorded

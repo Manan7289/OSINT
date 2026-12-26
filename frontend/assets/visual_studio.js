@@ -1,7 +1,8 @@
-/**
- * frontend/assets/visual_studio.js - Privacy-Preserving Visual Intelligence Studio
- * LocalOSINT v3.0 Global Intelligence Command Centre
- */
+/** Image analysis: metadata, face redaction and the consent-gated reference gallery. */
+import { escapeHtml as esc } from './html.js';
+import { globeMap } from './globe_map.js';
+
+const say = (message, kind = 'info') => window.app.showToast(message, kind);
 
 class VisualStudioEngine {
   constructor() {
@@ -52,7 +53,7 @@ class VisualStudioEngine {
 
   handleFileSelected(file) {
     if (!file.type.startsWith('image/')) {
-      alert("Please upload an image file (JPEG, PNG, WebP).");
+      say("Please upload an image file (JPEG, PNG, WebP).", 'error');
       return;
     }
     this.currentFilename = file.name;
@@ -65,22 +66,6 @@ class VisualStudioEngine {
   }
 
   bindActionButtons() {
-    const btnOpen = document.getElementById('btn-open-visual-studio');
-    const modal = document.getElementById('modal-visual-studio');
-    const btnClose = document.getElementById('btn-close-visual-studio');
-
-    if (btnOpen && modal) {
-      btnOpen.addEventListener('click', () => {
-        modal.classList.remove('hidden');
-        this.fetchAndRenderGallery();
-      });
-    }
-
-    if (btnClose && modal) {
-      btnClose.addEventListener('click', () => {
-        modal.classList.add('hidden');
-      });
-    }
 
     const toggleBlur = document.getElementById('toggle-bystander-blur');
     if (toggleBlur) {
@@ -148,11 +133,11 @@ class VisualStudioEngine {
 
     const gradeBadge = document.getElementById('badge-quality-grade');
     if (gradeBadge) {
-      gradeBadge.textContent = v.quality_grade || 'MODERATE';
-      gradeBadge.className = 'badge-telemetry';
-      if (v.quality_grade === 'HIGH_SHARPNESS') gradeBadge.classList.add('live');
-      else if (v.quality_grade === 'MODERATE') gradeBadge.classList.add('bootstrap');
-      else gradeBadge.classList.add('sanction');
+      gradeBadge.textContent = ({ HIGH_SHARPNESS: 'Sharp', MODERATE: 'Usable' }[v.quality_grade] || (v.quality_grade ? 'Too blurred' : 'Not rated'));
+      gradeBadge.className = 'badge';
+      if (v.quality_grade === 'HIGH_SHARPNESS') gradeBadge.classList.add('good');
+      else if (v.quality_grade === 'MODERATE') gradeBadge.classList.add('plain');
+      else gradeBadge.classList.add('poor');
     }
 
     const facesCountEl = document.getElementById('metric-faces-count');
@@ -174,7 +159,7 @@ class VisualStudioEngine {
           <td>GPS Coordinates</td>
           <td>
             ${gpsLat != null && gpsLon != null 
-              ? `${gpsLat.toFixed(5)}°, ${gpsLon.toFixed(5)}° <button id="btn-fly-exif-gps" class="btn btn-sm btn-outline" style="margin-left:6px;">Fly to Location</button>` 
+              ? `${gpsLat.toFixed(5)}°, ${gpsLon.toFixed(5)}° <button id="btn-fly-exif-gps" class="link">Show on map</button>` 
               : 'No GPS EXIF Tags'}
           </td>
         </tr>
@@ -183,10 +168,10 @@ class VisualStudioEngine {
       const btnFlyGps = document.getElementById('btn-fly-exif-gps');
       if (btnFlyGps && gpsLat != null && gpsLon != null) {
         btnFlyGps.addEventListener('click', () => {
-          if (window.globeMap) {
-            window.globeMap.flyToCoords(gpsLat, gpsLon, 14);
+          if (globeMap) {
+            globeMap.flyToCoords(gpsLat, gpsLon, 14);
             const modal = document.getElementById('modal-visual-studio');
-            if (modal) modal.classList.add('hidden');
+            if (modal) modal.close();
           }
         });
       }
@@ -207,17 +192,17 @@ class VisualStudioEngine {
         const attested = consentCheckbox ? consentCheckbox.checked : false;
 
         if (!name || !purpose) {
-          alert("Subject Name and Documented Consent Purpose are required.");
+          say("Subject Name and Documented Consent Purpose are required.", 'error');
           return;
         }
 
         if (!attested) {
-          alert("Explicit Consent Attestation checkbox is mandatory for biometric enrollment.");
+          say("Explicit Consent Attestation checkbox is mandatory for biometric enrollment.", 'error');
           return;
         }
 
         if (!this.currentImageBase64) {
-          alert("Please upload a reference image first.");
+          say("Please upload a reference image first.", 'error');
           return;
         }
 
@@ -240,10 +225,10 @@ class VisualStudioEngine {
           }
 
           const out = await res.json();
-          alert(`Subject '${out.subject_name}' enrolled successfully into Gallery (expires ${out.expires_at.substring(0, 10)}).`);
+          say(`Subject '${out.subject_name}' enrolled successfully into Gallery (expires ${out.expires_at.substring(0, 10)}).`);
           await this.fetchAndRenderGallery();
         } catch (e) {
-          alert(`Enrollment rejected: ${e.message}`);
+          say(`Enrollment rejected: ${e.message}`, 'error');
         }
       });
     }
@@ -264,12 +249,12 @@ class VisualStudioEngine {
         const attested = consentCheckbox ? consentCheckbox.checked : false;
 
         if (!attested || !reason) {
-          alert("Legal Consent Attestation and Justification Reason are mandatory to perform biometric matching.");
+          say("Legal Consent Attestation and Justification Reason are mandatory to perform biometric matching.", 'error');
           return;
         }
 
         if (!this.currentImageBase64) {
-          alert("Please upload a probe photo first.");
+          say("Please upload a probe photo first.", 'error');
           return;
         }
 
@@ -295,8 +280,8 @@ class VisualStudioEngine {
           if (outContainer) {
             if (data.matched) {
               outContainer.innerHTML = `
-                <div style="background:rgba(16,185,129,0.15); border:1px solid #10B981; padding:10px; border-radius:4px; color:#6EE7B7;">
-                  <strong>✓ MATCH CONFIRMED</strong><br>
+                <div class="notice">
+                  <strong>Match above the threshold</strong><br>
                   Subject: <strong>${esc(data.subject_name)}</strong><br>
                   Cosine Similarity: <strong>${(data.similarity_score || 0).toFixed(4)}</strong> (Threshold: ${data.match_threshold})<br>
                   Audit Ref: <code>${esc(data.audit_log_id)}</code>
@@ -304,8 +289,8 @@ class VisualStudioEngine {
               `;
             } else {
               outContainer.innerHTML = `
-                <div style="background:rgba(245,158,11,0.15); border:1px solid #F59E0B; padding:10px; border-radius:4px; color:#FCD34D;">
-                  <strong>NO MATCH FOUND</strong><br>
+                <div class="notice">
+                  <strong>No match</strong><br>
                   ${data.best_similarity == null ? 'The gallery is empty.' : `Closest similarity: ${data.best_similarity.toFixed(4)}, below the match threshold ${data.match_threshold}.`}
                 </div>
               `;
@@ -314,8 +299,8 @@ class VisualStudioEngine {
         } catch (e) {
           if (outContainer) {
             outContainer.innerHTML = `
-              <div style="background:rgba(239,68,68,0.15); border:1px solid #EF4444; padding:10px; border-radius:4px; color:#FCA5A5;">
-                <strong>MATCHING BLOCKED</strong><br>
+              <div class="notice">
+                <strong>Matching refused</strong><br>
                 ${esc(e.message)}
               </div>
             `;
@@ -332,10 +317,10 @@ class VisualStudioEngine {
     btn.addEventListener('click', async () => {
       try {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          alert("Webcam capture is not supported in this browser environment.");
+          say("Webcam capture is not supported in this browser environment.", 'error');
           return;
         }
-        btn.textContent = '⏳ Accessing Camera...';
+        btn.textContent = 'Waiting for the camera…';
         btn.disabled = true;
 
         const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
@@ -360,15 +345,15 @@ class VisualStudioEngine {
         this.currentImageBase64 = canvas.toDataURL('image/jpeg', 0.92);
         this.currentFilename = `webcam_frame_${Date.now()}.jpg`;
 
-        btn.textContent = '📷 Live Webcam Frame Capture';
+        btn.textContent = 'Take a webcam picture';
         btn.disabled = false;
 
         await this.analyzeCurrentImage();
       } catch (err) {
         console.warn("Webcam capture error:", err);
-        btn.textContent = '📷 Live Webcam Frame Capture';
+        btn.textContent = 'Take a webcam picture';
         btn.disabled = false;
-        alert(`Webcam access error: ${err.message || 'Permission denied or no camera device found.'}`);
+        say(`Webcam access error: ${err.message || 'Permission denied or no camera device found.'}`, 'error');
       }
     });
   }
@@ -384,7 +369,7 @@ class VisualStudioEngine {
 
       container.innerHTML = '';
       if (!subjects || subjects.length === 0) {
-        container.innerHTML = '<div style="color:var(--text-dim); font-size:11px; padding:10px;">No enrolled reference subjects in consented gallery.</div>';
+        container.innerHTML = '<div>No enrolled reference subjects in consented gallery.</div>';
         return;
       }
 
@@ -397,15 +382,15 @@ class VisualStudioEngine {
         card.innerHTML = `
           <div class="gallery-card-header">
             <div>
-              <strong style="color:var(--text-main); font-size:12px;">${esc(sub.subject_name)}</strong>
-              <div style="font-size:10px; color:var(--text-muted);">${esc(sub.consent_purpose)}</div>
+              <strong>${esc(sub.subject_name)}</strong>
+              <div>${esc(sub.consent_purpose)}</div>
             </div>
             <button class="btn-revoke-consent" data-id="${esc(sub.gallery_id)}" title="Revoke biometric enrollment">Revoke</button>
           </div>
           <div class="gallery-card-body">
             <span>Enrolled: <strong>${esc((sub.enrolled_at || '').substring(0, 10))}</strong></span>
-            <span>Retention: <strong style="color:${daysLeft < 15 ? '#EF4444' : '#10B981'};">${daysLeft} days left</strong></span>
-            <div style="font-size:9px; color:var(--text-dim); word-break:break-all; margin-top:2px;">
+            <span>Retention: <strong>${daysLeft} days left</strong></span>
+            <div>
               ID: <code>${esc(sub.gallery_id)}</code>
             </div>
           </div>
@@ -425,7 +410,7 @@ class VisualStudioEngine {
       });
     } catch (e) {
       console.warn("Gallery fetch error:", e);
-      container.innerHTML = '<div style="color:var(--text-dim); font-size:11px;">Consented gallery status unavailable.</div>';
+      container.innerHTML = '<div>Consented gallery status unavailable.</div>';
     }
   }
 
@@ -433,12 +418,13 @@ class VisualStudioEngine {
     try {
       const res = await fetch(`/api/v1/visual/gallery/${galleryId}`, { method: 'DELETE' });
       if (!res.ok) throw new Error("Revocation failed");
-      if (window.app) window.app.showToast("Biometric consent revoked and record deleted.", "success");
+      say('Consent revoked and record deleted.');
       await this.fetchAndRenderGallery();
     } catch (e) {
-      alert(`Revocation failed: ${e.message}`);
+      say(`Revocation failed: ${e.message}`, 'error');
     }
   }
 }
 
-window.visualStudio = new VisualStudioEngine();
+export const visualStudio = new VisualStudioEngine();
+window.visualStudio = visualStudio;
