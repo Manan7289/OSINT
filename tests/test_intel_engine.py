@@ -357,3 +357,63 @@ def test_sample_data_never_reaches_live_data():
     assert all(e["title"].startswith("Sample:") for e in sample.events(None, 168)["events"])
     assert sample.store.db.db_path != live.store.db.db_path
     assert live.store.count() == before and not any(e["provider"] == "sample" for e in live.store.events())
+
+
+def test_imported_districts_belong_to_their_state(tmp_path, monkeypatch):
+    from backend.intel import geography as module
+    from scripts.import_districts import convert
+
+    square = [[73.6, 18.3], [74.2, 18.3], [74.2, 18.8], [73.6, 18.8], [73.6, 18.3]]
+    data = {"features": [{"properties": {"n": "Pune"}, "geometry": {"type": "Polygon", "coordinates": [square]}}, {"properties": {}, "geometry": {"type": "Polygon", "coordinates": [square]}}]}
+    regions = convert("IN", data, "n")
+    assert [r["id"] for r in regions] == ["IN-MH/Pune"]
+    (tmp_path / "IN.json").write_text(__import__("json").dumps({"unit": 1000, "regions": regions}))
+    local = module.Geography(district_dir=tmp_path)
+    assert local.district_countries() == ["IN"]
+    district = local.region("IN-MH/Pune")
+    assert district.level == "admin2" and district.contains(18.52, 73.86) and not district.contains(19.5, 73.86)
+
+
+@pytest.mark.parametrize("wording, verdict", [
+    ("Not accurate", "FALSE"), ("Not entirely true", "MISLEADING"), ("False. There is no evidence for it.", "FALSE"), ("No es cierto", "INSUFFICIENT_EVIDENCE"),
+    ("nicht wahr", "INSUFFICIENT_EVIDENCE"), ("不属实", "INSUFFICIENT_EVIDENCE"), ("غير صحيح", "INSUFFICIENT_EVIDENCE"), ("No evidence", "UNVERIFIED"), ("True", "TRUE"),
+])
+def test_a_negated_rating_is_never_read_as_true(wording, verdict):
+    assert classify_rating(wording) == verdict
+
+
+def test_a_gap_in_collection_is_not_covered(data):
+    data.store.record_run("usgs", NOW, "OK", {}, 5, NOW - 60 * DAY)
+    data.store.record_run("usgs", NOW, "OK", {}, 5, NOW - 7 * DAY)
+    assert data.store.provider_history()["usgs"]["covers_from"] == to_iso(NOW - 60 * DAY)  # carried on
+    with data.store.db.get_connection() as conn:
+        conn.execute("UPDATE intel_provider_runs SET finished_at = ?;", (to_iso(NOW - 20 * DAY),))
+    data.store.record_run("usgs", NOW, "OK", {}, 5, NOW - 7 * DAY)
+    assert len(data.store.provider_history()["usgs"]["covered"]) == 2
+    assert data.coverage(utcnow(), 24 * 5)["GEOLOGICAL"]["status"] == "COVERED"
+    assert data.coverage(utcnow(), 24 * 15)["GEOLOGICAL"]["status"] == "PARTIAL"
+    assert data.coverage(NOW - 30 * DAY, 24)["GEOLOGICAL"]["status"] == "COVERED"
+    assert data.coverage(NOW - 15 * DAY, 24)["GEOLOGICAL"]["status"] == "NONE"
+    assert not data._comparable("GEOLOGICAL", utcnow(), 24 * 7)
+
+
+def test_circulation_stays_with_its_country_and_its_date(data):
+    review = {"publisher": "Checker", "publisher_site": "checker.example", "url": "https://checker.example/1", "rating_text": "False", "review_date": to_iso(NOW - 5 * DAY)}
+    data.claims.ingest([{"text": "A claim about nothing in particular that people shared", "reviews": [review]}], NOW)
+    claim = data.claims.list()[0]["claim_id"]
+    data.claims.set_region(claim, "IN", "CIRCULATION", "Seen in public posts", "https://example.org/seen", NOW - DAY)
+    assert data.region("IN", None, 168)["misinformation"]["claims"] == 1
+    state = data.region("IN-MH", None, 168)
+    assert state["misinformation"]["claims"] == 0 and state["claims"] == [] and "MISINFORMATION" not in [c["category"] for c in state["categories"]]
+    assert data.claims.list(at=NOW - 2 * DAY)[0]["regions"] == []
+
+
+def test_a_first_reading_does_not_flood_the_alerts(data):
+    personal.save_watchlist(data.store.db, "All", {"categories": [], "regions": []})
+    created = data.store.ingest([event("old", ago=100), event("new", place="Delhi", ago=3)], NOW)["created"]
+    assert [a["event_id"] for a in personal.evaluate_watchlists(data.store.db, data.store, created)] == ["test:new"]
+
+
+def test_an_undated_record_is_known_from_its_storage(data):
+    data.store.ingest([event("late", ago=48, published_at=None, updated_at=None, evidence=[Evidence("a", "a", "B", "https://a.example/1")])], NOW)
+    assert data.store.events(at=NOW - 10 * HOUR) == [] and len(data.store.events()) == 1

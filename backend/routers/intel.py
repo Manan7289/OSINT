@@ -282,7 +282,7 @@ async def create_event(req: EventIn):
         precision = req.precision
     event = IntelEvent(
         provider="analyst", native_id=short_hash(req.category, req.title.lower(), when.isoformat()), category=req.category, event_type="ANALYST_REPORT", title=req.title, summary=req.summary, event_time=when,
-        published_at=when, updated_at=utcnow() if req.ongoing else when, status="ONGOING" if req.ongoing else "ENDED", lat=lat, lon=lon, precision=precision, country=req.country, severity=req.severity,
+        updated_at=utcnow() if req.ongoing else None, status="ONGOING" if req.ongoing else "ENDED", lat=lat, lon=lon, precision=precision, country=req.country, severity=req.severity,
         severity_basis="Your own estimate", violence=req.violence, evidence=[e.build() for e in req.evidence])
     result = await asyncio.to_thread(intel_pipeline.store.ingest, [event])
     if result["rejected"]:

@@ -2,7 +2,7 @@
  * The inspector: what is known about an area, an event, an asset, a claim or a sea passage, and where that comes from.
  * Everything shown here is read from the database. Where nothing is stored, it says so instead of showing a default.
  */
-import { address, get, intel, send } from './api.js';
+import { address, cancel, get, intel, send } from './api.js';
 import { ago, byId, day, html, link, loadScript, plural, position, put, webUrl, when, words } from './html.js';
 import { data, eventVisible, set, state } from './store.js';
 import { world } from './geo.js';
@@ -19,7 +19,7 @@ export const VERDICTS = { TRUE: 'Verified', FALSE: 'False', MISLEADING: 'Mislead
 const now = () => (state.at ? new Date(state.at) : Date.now());
 const body = () => byId('inspector-body');
 const back = [];
-let current = null, graph = null;
+let current = null, wanted = null, graph = null;
 let notify = () => {};
 
 export const stateMark = code => html`<span class="data-state ${String(code).toLowerCase()}">${STATE_WORDS[code] || words(code)}</span>`;
@@ -44,7 +44,9 @@ export const claimRow = c => html`<li class="claim"><div class="verdict ${c.verd
 
 /* ---------------------------------------------------------------- frame */
 
+/** Draws a view, unless the user opened another one while it was loading. */
 function show(view, title, subtitle, content, actions = '') {
+  if (view !== wanted) return;
   current = view;
   byId('inspector-title').textContent = title;
   put(byId('inspector-subtitle'), subtitle);
@@ -60,6 +62,7 @@ const failed = error => put(body(), html`<div class="notice">${error.message} ${
 
 /** Opens a view. `stay` refreshes the current view without a new entry in the history. */
 export async function open(view, { stay = false } = {}) {
+  wanted = view; cancel('inspector');
   if (!stay) {
     if (current && JSON.stringify(key(current)) !== JSON.stringify(key(view))) back.push(current);
     if (back.length > 30) back.shift();
@@ -69,10 +72,10 @@ export async function open(view, { stay = false } = {}) {
     if (!phone || view.type !== 'overview' || view.asked) { byId('zone-4-hud').classList.add('open'); if (phone) byId('zone-2-hud').classList.remove('open'); }
     if (!state.layout.rightOpen) set({ layout: { rightOpen: true } });
   }
-  try { await VIEWS[view.type](view, stay); } catch (error) { current = view; failed(error); }
+  try { await VIEWS[view.type](view, stay); } catch (error) { if (view === wanted) { current = view; failed(error); } }
 }
 const key = v => [v.type, v.id, v.other];
-export const refreshInspector = () => current && open(current, { stay: true });
+export const refreshInspector = () => wanted && open(wanted, { stay: true });
 export const currentView = () => current;
 export function goBack() { const view = back.pop(); if (view) { view.fresh = true; current = null; open(view, { stay: true }); mark(view); } }
 export const openOverview = ({ asked = false } = {}) => { back.length = 0; globeMap.select(); return open({ type: 'overview', asked }); };
@@ -115,7 +118,7 @@ async function region(view, stay) {
   const compared = [...new Set([...Object.keys(before.current), ...Object.keys(before.counts)])], most = Math.max(1, ...Object.values(before.current), ...Object.values(before.counts));
   const claimIds = new Set(r.misinformation?.claim_ids || []), claims = [...r.claims].sort((a, b) => claimIds.has(b.claim_id) - claimIds.has(a.claim_id));
   const missing = Object.entries(r.coverage).filter(([, v]) => v.status !== 'COVERED');
-  show(view, r.name, html`${r.level === 'country' ? 'Country' : html`State or province in <button type="button" class="link" data-act="region" data-id="${r.country}">${r.country_name}</button>`}. ${stateMark(r.state)}`, html`
+  show(view, r.name, html`${r.level === 'country' ? 'Country' : html`${r.level === 'admin2' ? 'District' : 'State or province'} in <button type="button" class="link" data-act="region" data-id="${r.country}">${r.country_name}</button>`}. ${stateMark(r.state)}`, html`
     ${section('Summary', html`<ul class="summary">${r.summary.map(s => html`<li>${s.text}${s.event_ids?.length > 0 && html` <button type="button" class="link" data-act="event" data-id="${s.event_ids[0]}">Latest report</button>`}</li>`)}</ul>
       <p class="quiet">Written by fixed rules from ${plural(r.event_total, 'stored event')} of ${plural(r.independent_sources, 'independent source')}, ${day(r.timeline.from)} to ${when(r.at)}.</p>`)}
     ${r.categories.length > 0 && section('By category', r.categories.map(c => html`<article class="category">
@@ -125,7 +128,7 @@ async function region(view, stay) {
           ${fact('Sources', `${c.independent_sources} independent`)}${c.category === 'UNREST' && fact('Character', `${plural(c.peaceful_events, 'peaceful event')}, ${c.violent_events} with violence`)}${c.contradicted_events > 0 && fact('Contradicted', plural(c.contradicted_events, 'event'))}${fact('Shading', c.reason)}</dl></article>`), { note: 'Bars share one scale' })}
     ${r.events.length > 0 && section('Developments', html`<ul class="rows">${r.events.slice(0, view.all ? 500 : 8).map(eventRow)}</ul>${r.events.length > 8 && !view.all && button('all-events', `Show all ${r.events.length}`)}`)}
     ${misinformation(r, claims, view)}
-    ${r.stories.length > 0 && section('Related reports', html`<ul class="plain stories">${r.stories.slice(0, 10).map(storyRow)}</ul>`)}
+    ${r.stories.length > 0 && section('Related reports', html`<ul class="plain stories">${r.stories.slice(0, 10).map(storyRow)}</ul>`, { note: r.level === 'country' ? '' : `About ${r.country_name}` })}
     ${r.contradicted.length > 0 && section('Contradictions', html`<p>Sources disagree about these events.</p><ul class="rows">${r.contradicted.map(eventRow)}</ul>`)}
     ${compared.length > 0 && section('Compared with the period before', html`<p class="quiet">${day(before.from)} to ${day(before.to)}, the same length.</p><table class="table"><thead><tr><th>Category</th><th>Now, then before</th></tr></thead><tbody>${compared.map(c => html`<tr><td>${labelOf(c)}</td><td>${pair(before.current[c] || 0, before.counts[c] || 0, most, c)}</td></tr>`)}</tbody></table>`)}
     ${r.sources.length > 0 && section('Evidence', html`<table class="table"><thead><tr><th>Original source</th><th>Grade</th><th>Reports</th></tr></thead><tbody>${r.sources.map(s => html`<tr><td>${s.name}</td><td><abbr title="${data.reliability?.[s.reliability] || ''}">${s.reliability}</abbr></td><td>${s.reports}</td></tr>`)}</tbody></table>
@@ -138,9 +141,9 @@ async function region(view, stay) {
 function misinformation(r, claims, view) {
   const m = r.misinformation;
   if (!m) return '';
-  const titles = { ELEVATED: 'Elevated: more fact-checked false claims than usual', NORMAL: 'Not elevated', INSUFFICIENT_EVIDENCE: 'Insufficient evidence' };
+  const titles = { ELEVATED: 'Elevated: more fact-checked false claims than usual', WITHIN_BASELINE: 'Not elevated', INSUFFICIENT_EVIDENCE: 'Insufficient evidence' };
   return section('Misinformation', html`<p><strong>${titles[m.status] || words(m.status)}</strong></p><p>${m.explanation}</p>
-    <table class="table"><thead><tr><th>Needed for a statement</th><th>Found</th><th>Needed</th></tr></thead><tbody>${m.requirements.map(q => html`<tr class="${q.met ? '' : 'unmet'}"><td>${q.name}</td><td>${q.value}</td><td>${q.required}</td></tr>`)}</tbody></table>
+    ${m.requirements.length > 0 && html`<table class="table"><thead><tr><th>Needed for a statement</th><th>Found</th><th>Needed</th></tr></thead><tbody>${m.requirements.map(q => html`<tr class="${q.met ? '' : 'unmet'}"><td>${q.name}</td><td>${q.value}</td><td>${q.required}</td></tr>`)}</tbody></table>`}
     ${m.history?.length > 0 && html`${bars(m.history, { from: new Date(+new Date(r.at) - m.history.length * m.window_days * 86400000), minutes: m.window_days * 1440, category: 'MISINFORMATION', unit: 'false claim', name: 'False or misleading claims' })}<p class="quiet">Claims rated false or misleading that spread here, per ${m.window_days} days.</p>`}
     ${claims.length > 0 && html`<ul class="plain">${claims.slice(0, view.allClaims ? 200 : 4).map(claimRow)}</ul>${claims.length > 4 && !view.allClaims && button('all-claims', `Show all ${claims.length} claims`)}`}`, { open: m.status === 'ELEVATED' });
 }
@@ -198,7 +201,7 @@ async function asset(view, stay) {
   const others = (near?.proximate_assets || []).filter(a => a.entity_id !== d.asset_id && (state.dataset === 'sample' || a.telemetry_status !== 'OFFLINE_BOOTSTRAP'));
   const kind = d.kind === 'AIRCRAFT' && l.is_military ? 'MILITARY_AIRCRAFT' : d.kind;
   show(view, d.label, html`${ASSET_NAMES[kind] || words(kind)}. ${stateMark(d.data_state)}`, html`
-    ${d.sanction && sanction(d.sanction)}
+    ${state.at && html`<div class="notice">These are the latest stored facts, not those of the replayed moment.</div>`}${d.sanction && sanction(d.sanction)}
     <dl class="facts">${fact('Last report', html`${when(l.observed_at)} <span class="quiet">${ago(l.observed_at)}</span>`)}${fact('Position', position(l.lat, l.lon))}${fact('Area', [d.region.admin1, d.region.country].filter(Boolean).join(', ') || 'Outside every country, or at sea')}
       ${d.kind !== 'CAMERA' && fact('Height', l.altitude_m == null ? 'Not reported' : `${Math.round(l.altitude_m).toLocaleString('en-GB')} m`)}${d.kind !== 'CAMERA' && fact('Speed', l.speed_kts == null ? 'Not reported' : `${l.speed_kts.toFixed(1)} kn`)}${fact('Heading', l.heading_deg == null ? 'Not reported' : `${Math.round(l.heading_deg)}°`)}
       ${fact('Transponder code', l.squawk)}${fact('Identifier', d.asset_id.split(':').slice(1).join(':'))}${fact('Source', d.source)}${fact('Zones', d.geofences.map(g => g.name).join(', '))}</dl>
@@ -209,7 +212,7 @@ async function asset(view, stay) {
     ${section('Within 50 km', near === null ? html`<p>Could not be loaded.</p>` : others.length ? html`<ul class="rows">${others.map(a => html`<li><button type="button" class="row" data-act="asset" data-id="${a.entity_id}"><span class="row-main"><span class="row-title">${a.display_label || a.entity_id}</span><span class="quiet">${ASSET_NAMES[a.layer_type] || words(a.layer_type)}, ${a.distance_km.toFixed(1)} km, bearing ${Math.round(a.bearing_deg)}°</span></span></button></li>`)}</ul>` : html`<p>No other asset has a recent position here.</p>`, { note: `${others.length}` })}
     ${Object.keys(d.details).length > 0 && section('Details from the source', html`<dl class="facts">${Object.entries(d.details).map(([k, v]) => fact(words(k), webUrl(v) ? link(v, 'Open') : typeof v === 'object' ? JSON.stringify(v) : v))}</dl>`, { open: false })}`,
   html`${d.promotable && !d.case_entity && button('promote', 'Add to case', { id: d.asset_id })}${button('fly', 'Show on map', { lat: l.lat, lon: l.lon, zoom: 9 })}`);
-  if (d.case_entity) { put(byId('case-part'), await casePart(d.case_entity.id)); drawGraph(d.case_entity.id); }
+  if (d.case_entity) { const part = await casePart(d.case_entity.id); if (view === wanted && byId('case-part')) { put(byId('case-part'), part); drawGraph(d.case_entity.id); } }
 }
 
 const sanction = s => html`<div class="notice strong"><strong>Matches a sanctions record</strong>${s.list_is_sample && html`<p>The list is the bundled sample, not the current official one.</p>`}
@@ -234,7 +237,7 @@ async function caseEntity(view, stay) {
   globeMap.select({ point: view.point });
   show(view, e.display_label, `${words(e.ftm_schema)} in the open case`, html`<dl class="facts">${fact('Value', e.canonical_value)}${fact('Place', e.location_label)}${fact('Risk score', e.risk_score ? `${e.risk_score} of 100` : false)}${fact('Reasons', (e.risk_reasons || []).join('; '))}${fact('First seen', when(e.first_seen_at))}${fact('Last seen', when(e.last_seen_at))}</dl>${await casePart(e.id)}`,
     html`${v.asset_id && button('asset', 'Open track', { id: v.asset_id })}${view.point && button('fly', 'Show on map', { ...view.point, zoom: 9 })}`);
-  drawGraph(e.id);
+  if (view === wanted) drawGraph(e.id);
 }
 
 /** The surroundings of an entity, drawn from stored claims only. */

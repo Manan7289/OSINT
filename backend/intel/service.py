@@ -75,7 +75,7 @@ class Dataset:
             past = history.get(provider.id, {})
             last, state = past.get("last_run"), self.pipeline.state(provider) if self.name == "live" else "READY"
             success = parse_time(past.get("last_success"))
-            late = success is None or now - success > datetime.timedelta(minutes=max(60, 3 * provider.interval_minutes))
+            late = success is None or now - success > provider.tolerance
             if provider.kind == "MANUAL":
                 health = "MANUAL"
             elif state != "READY":
@@ -108,11 +108,10 @@ class Dataset:
             for provider in self.pipeline.providers.values():
                 if category not in provider.categories or provider.kind == "MANUAL":
                     continue
-                past = history.get(provider.id, {})
-                since, last = parse_time(past.get("covers_from")), parse_time(past.get("last_success"))
-                if since is None or last is None or since > at or last < start:
+                stretches = [s for s in covered(history, provider) if s[0] < at and s[1] > start]
+                if not stretches:
                     continue
-                full = since <= start and last >= at - datetime.timedelta(minutes=max(60, 3 * provider.interval_minutes))
+                full = any(since <= start and until >= at for since, until in stretches)
                 (watching if full else partial).append(provider.name)
                 worldwide = worldwide or (full and provider.global_coverage)
             status = "COVERED" if watching else "PARTIAL" if partial else "NONE"
@@ -131,10 +130,12 @@ class Dataset:
         newest = max((s["last_success"] for s in relevant if s["last_success"]), default=None)
         if self.name == "sample":
             state = "SAMPLE"
-        elif newest is None:
-            state = "LIVE" if self.store.count() else "UNAVAILABLE"
+        elif newest is None and not self.store.count():
+            state = "UNAVAILABLE"
         elif at is not None:
             state = "HISTORICAL"
+        elif newest is None:
+            state = "LIVE"  # only your own entries
         else:
             states = {s["data_state"] for s in relevant}
             state = next((s for s in ("LIVE", "CACHED", "STALE") if s in states), "STALE")
@@ -274,8 +275,8 @@ class Dataset:
     def _comparable(self, category: str, moment: datetime.datetime, hours: float) -> bool:
         """Two periods can only be compared if the same sources covered both."""
         history, start = self.store.provider_history(), moment - datetime.timedelta(hours=2 * hours)
-        active = [history[p.id] for p in self.pipeline.providers.values() if category in p.categories and p.kind != "MANUAL" and history.get(p.id, {}).get("last_success")]
-        return bool(active) and all(parse_time(h["covers_from"]) <= start for h in active)
+        active = [covered(history, p) for p in self.pipeline.providers.values() if category in p.categories and p.kind != "MANUAL" and history.get(p.id, {}).get("last_success")]
+        return bool(active) and all(any(since <= start and until >= moment for since, until in stretches) for stretches in active)
 
     def region(self, region_id: str, at: Optional[datetime.datetime], hours: float, compare_to: Optional[datetime.datetime] = None) -> Dict[str, Any]:
         """Everything the inspector shows about one region."""
@@ -296,12 +297,13 @@ class Dataset:
         for row in rows:
             row["trend"] = trend(current[row["category"]], before[row["category"]], self._comparable(row["category"], moment, max(hours, (gap + hours) / 2)))
         country = region.country
-        assessment = self.claims.assessments(at).get(country)
+        # Circulation is recorded and measured per country. A state must not inherit its country's result.
+        assessment = self.claims.assessments(at).get(country) if level == "country" else None
         if assessment:
             rows.append(misinformation_row(assessment))
-        claims = [c for c in self.claims.list(at=at, region=country, limit=100)]
+        claims = self.claims.list(at=at, region=region_id, limit=100)
         for claim in claims:
-            claim["roles"] = [r["role"] for r in claim["regions"] if r["region_id"].split("-")[0] == country]
+            claim["roles"] = [r["role"] for r in claim["regions"] if r["region_id"].startswith(region_id)]
         sources = Counter((e["lineage"], e["source_name"], e["reliability"]) for event in events for e in event["evidence"] if e["stance"] == "SUPPORTS")
         ordered = sorted(events, key=lambda e: e["event_time"], reverse=True)
         return {
@@ -312,7 +314,7 @@ class Dataset:
             "timeline": histogram(events, moment, hours), "contradicted": [brief(e) for e in ordered if e["confidence"]["contradicting_sources"]][:20],
             "sources": [{"lineage": k[0], "name": k[1], "reliability": k[2], "reports": n} for k, n in sources.most_common(40)], "independent_sources": len({k[0] for k in sources}),
             "precision": dict(Counter(e["precision"] for e in events)), "stories": self.news.stories(at=at, hours=min(hours, 24 * 14), region=country, limit=25),
-            "claims": claims[:40], "misinformation": assessment or no_circulation(), "children": self.regions(at, hours, country)["regions"][:60] if level == "country" and region.has_admin1 else [],
+            "claims": claims[:40], "misinformation": assessment or no_circulation(level), "children": self.regions(at, hours, country)["regions"][:60] if level == "country" and region.has_admin1 else [],
             **self.data_state(at),
         }
 
@@ -410,9 +412,14 @@ def misinformation_row(assessment: Dict[str, Any]) -> Dict[str, Any]:
             "freshness": "FRESH", "trend": {"direction": "RISING" if elevated else "UNKNOWN", "previous": None, "reason": assessment["explanation"]}, "max_severity": None}
 
 
-def no_circulation() -> Dict[str, Any]:
+def covered(history: Dict[str, Dict[str, Any]], provider: Any) -> List[Tuple[datetime.datetime, datetime.datetime]]:
+    """Periods a provider covered without a gap. The latest reading counts until the next one is overdue."""
+    return [(parse_time(since), parse_time(until) + provider.tolerance) for since, until in history.get(provider.id, {}).get("covered", [])]
+
+
+def no_circulation(level: str = "country") -> Dict[str, Any]:
     return {"status": "INSUFFICIENT_EVIDENCE", "claims": 0, "publishers": 0, "requirements": [], "history": [], "claim_ids": [],
-            "explanation": "No fact-checked claim has documented circulation here. That a claim is about this place does not show that it spread here."}
+            "explanation": "This is measured for whole countries only." if level != "country" else "No fact-checked claim has documented circulation here. That a claim is about this place does not show that it spread here."}
 
 
 def executive_summary(name: str, rows: List[Dict[str, Any]], events: List[Dict[str, Any]], coverage: Dict[str, Dict[str, Any]], hours: float, settings: Dict[str, Any]) -> List[Dict[str, Any]]:

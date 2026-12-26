@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import uuid
 from typing import Any, Dict, List, Optional, Sequence
@@ -44,7 +45,9 @@ def evaluate_watchlists(database: DatabaseManager, store: IntelStore, event_ids:
     if not watchlists:
         return []
     wanted = set(event_ids)
-    events = [e for e in store.events(hours=24 * 7) if e["event_id"] in wanted]
+    # A first reading brings weeks of history. Only what became known lately is news.
+    recent = to_iso(utcnow() - datetime.timedelta(hours=48))
+    events = [e for e in store.events(hours=24 * 7) if e["event_id"] in wanted and max(e["known_at"], e.get("updated_at") or "") >= recent]
     alerts = []
     with database.get_connection() as conn:
         for event in events:

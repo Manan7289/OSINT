@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 RETENTION_DAYS = int(os.environ.get("LOCALOSINT_INTEL_RETENTION_DAYS", "120"))
 MAX_BACKOFF_MINUTES = 240
+MAX_MESSAGES_PER_RUN = 10
 
 
 class IntelPipeline:
@@ -100,7 +101,7 @@ class IntelPipeline:
             desk: Any = self.news if provider.kind == "NEWS" else self.claims
             counts = desk.ingest(items, started)
             result = {"created": [None] * counts["created"], "updated": [None] * counts.get("revised", 0), "rejected": counts.get("rejected", 0)}
-        self.store.record_run(provider.id, started, "OK", result, records, covers)
+        self.store.record_run(provider.id, started, "OK", result, records, covers, tolerance=provider.tolerance)
         alerts: List[Dict[str, Any]] = []
         if provider.kind == "EVENTS":
             alerts = evaluate_watchlists(self.db, self.store, [*result["created"], *result["updated"], *result["corroborated"]])
@@ -171,8 +172,9 @@ class IntelPipeline:
     async def announce(outcome: Dict[str, Any], publish: Callable[[str, Dict[str, Any]], Any]) -> None:
         if outcome["status"] in ("OK", "ERROR"):
             await publish("INTEL_UPDATED", {k: outcome.get(k) for k in ("provider", "status", "created", "updated")})
-        for alert in outcome["alerts"]:
-            await publish("INTEL_ALERT", alert)
+        for n, alert in enumerate(outcome["alerts"]):
+            # All alerts reach the page. A flood is not passed on to Telegram or Discord.
+            await publish("INTEL_ALERT", alert if n < MAX_MESSAGES_PER_RUN else {**alert, "channels": []})
 
 
 intel_pipeline = IntelPipeline()

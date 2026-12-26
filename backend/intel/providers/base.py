@@ -86,6 +86,11 @@ class Provider:
     optional = False  # needs an account, key or registration
     kind = "EVENTS"  # EVENTS, NEWS or CLAIMS
 
+    @property
+    def tolerance(self) -> datetime.timedelta:
+        """How long a reading may be late before the time in between counts as not covered."""
+        return datetime.timedelta(minutes=max(60, 3 * self.interval_minutes))
+
     def missing_configuration(self) -> List[str]:
         return [name for name in self.required_env if not os.environ.get(name)]
 

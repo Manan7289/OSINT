@@ -208,7 +208,8 @@ class GlobeMapEngine {
   areaUnder({ lat, lng }) {
     const country = countryAt(lat, lng);
     if (!country || this.camera().zoom < STATES_FROM) return country;
-    return areaAt(world.states.get(country.id), lat, lng) || country;
+    const district = state.overlays.districts && this.camera().zoom >= DISTRICTS_FROM && areaAt(world.districts.get(country.id), lat, lng);
+    return district || areaAt(world.states.get(country.id), lat, lng) || country;
   }
   entryOf(area) { return area.level === 'country' ? data.regions.get(area.id) : data.admin1.get(area.country)?.get(area.id); }
 
@@ -230,6 +231,7 @@ class GlobeMapEngine {
 const now = () => (state.at ? new Date(state.at) : Date.now());
 
 function describeArea(area, entry) {
+  if (area.level === 'admin2') return html`<strong>${area.name}</strong><div class="quiet">District. Click to read its reports.</div>`;
   const { primary, others, local } = areaView(entry), rows = [primary, ...others].filter(Boolean).slice(0, 4);
   return html`<strong>${area.name}</strong>${rows.length ? rows.map(c => html`<div class="hover-row">${chip(c.category)}<span>${labelOf(c.category)}</span><span class="quiet">${words(c.confidence)} confidence, ${c.newest_age_hours == null ? words(c.freshness).toLowerCase() : `${Math.round(c.newest_age_hours)} h old`}</span></div>`)
     : html`<div class="quiet">${local.length ? `${plural(local.reduce((n, c) => n + c.events, 0), 'local report')}. Too few to shade the area.` : 'No reports match. This is not proof that nothing happened.'}</div>`}`;

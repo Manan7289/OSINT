@@ -92,7 +92,9 @@ def test_gdelt_groups_rows_and_never_claims_a_city_for_a_country():
     provider.fetch = lambda: [gdelt_row(), gdelt_row(url="https://other.example/b", articles="8"), gdelt_row(url="https://www.example.com/c"), gdelt_row(code="010"), gdelt_row(articles="1"), gdelt_row(day="20160309"), ["broken"]]
     events, records, malformed = provider.collect(NOW)
     assert (len(events), records, malformed) == (1, 7, 1)
-    assert {e.lineage for e in events[0].evidence} == {"example.com", "other.example"}
+    # Several outlets, but nobody can tell copies from own reporting, so together they are one source
+    assert {e.source_name for e in events[0].evidence} == {"example.com", "other.example"}
+    assert {e.lineage for e in events[0].evidence} == {"gdelt"}
     assert events[0].violence == "REPORTED"
     assert parse(provider, gdelt_row(code="141")).violence == "NONE_REPORTED"
     assert parse(provider, gdelt_row(geo="1")).admin1 is None

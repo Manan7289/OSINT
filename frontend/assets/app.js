@@ -166,7 +166,7 @@ async function start() {
   onChange(keys => {
     if (['layout', 'theme', 'hours', 'mode'].some(k => keys.has(k))) applyLayout();
     if (['summary', 'serverDown', 'error', 'dataset', 'at', 'offline', 'loading'].some(k => keys.has(k))) status();
-    if (keys.has('summary') || keys.has('evidence') || (keys.has('visible') && currentView()?.type === 'overview')) refreshInspector();
+    if (keys.has('summary') || keys.has('evidence') || (keys.has('visible') && currentView()?.type === 'overview')) { if (!document.activeElement?.closest('#inspector-body input')) refreshInspector(); }
     if (keys.has('hours') && currentView()?.type !== 'overview') refreshInspector();
   });
   setInterval(status, 30000);

@@ -105,7 +105,7 @@ def build_sample(database: DatabaseManager, now: datetime.datetime) -> None:
     for claim in claims.list(at=now, limit=200):
         if "general claim" in claim["text"]:
             continue
-        claims.set_region(claim["claim_id"], "BR", "CIRCULATION", "Sample: invented circulation record", "https://example.org/sample/circulation")
+        claims.set_region(claim["claim_id"], "BR", "CIRCULATION", "Sample: invented circulation record", "https://example.org/sample/circulation", now - day * 200)
     # Quiet areas in the sample are covered, so the interface can show the difference to missing coverage
     for provider in ("usgs", "eonet", "gdacs", "gdelt", "ioda", "who_don", "google_factcheck", "feed:un_news"):
         store.record_run(provider, now, "OK", {}, 0, now - day * 200)

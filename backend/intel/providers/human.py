@@ -92,7 +92,8 @@ class GdeltEvents(Provider):
             lat=float(record[56]), lon=float(record[57]), precision=precision, place=place, severity=severity,
             severity_basis=f"Fixed level for the event type '{label.lower()}'. GDELT does not report damage or casualties.",
             violence=violence, measures={"articles": int(record[33]), "cameo": record[26]}, url=url,
-            evidence=[Evidence(domain, domain, "C", url, "", added)],
+            # GDELT does not tell copies of one agency text from separate reporting, so everything it reads is one source
+            evidence=[Evidence(domain, "gdelt", "C", url, "", added)],
         )
 
     def combine(self, events: List[IntelEvent]) -> List[IntelEvent]:

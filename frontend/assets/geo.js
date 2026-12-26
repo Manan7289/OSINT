@@ -12,7 +12,7 @@ export const PROJECT = {
 
 class Area {
   constructor(raw, country) {
-    Object.assign(this, { id: raw.id, name: raw.name, area: raw.area || 0, bbox: raw.bbox, label: raw.label, country: country || raw.id, level: country ? 'admin1' : 'country', hasStates: Boolean(raw.admin1) });
+    Object.assign(this, { id: raw.id, name: raw.name, area: raw.area || 0, bbox: raw.bbox, label: raw.label, country: country || raw.id, level: raw.id.includes('/') ? 'admin2' : country ? 'admin1' : 'country', hasStates: Boolean(raw.admin1) });
     // Rings are stored as differences in thousandths of a degree
     this.polygons = raw.polygons.flatMap((polygon, n) => {
       let crosses = false;
@@ -109,7 +109,7 @@ export const loadStates = country => once(`states ${country}`, async () => {
 /** Districts exist only for countries whose boundary file the owner imported. */
 export const loadDistricts = country => once(`districts ${country}`, async () => {
   const areas = (await file(`/api/v1/intel/districts/${country}`)).regions.map(r => new Area(r, country));
-  world.districts.set(country, areas);
+  areas.forEach(a => world.byId.set(a.id, a)); world.districts.set(country, areas);
   return areas;
 });
 

@@ -117,7 +117,7 @@ class IntelStore:
             for event in accepted:
                 payload = event.payload()
                 digest, stamp = payload_hash(payload), to_iso(now)
-                known, changed_at = to_iso(event.known_at()), to_iso(event.updated_at or now)
+                known, changed_at = to_iso(event.known_at(now)), to_iso(event.updated_at or now)
                 start = to_iso(event.event_time)
                 until = max(start, to_iso(event.updated_at or now) if event.status == "ONGOING" else to_iso(event.ends_at or event.event_time))
                 row = conn.execute(
@@ -161,7 +161,7 @@ class IntelStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     [(e.key(event.event_id), event.event_id, e.source_name[:200], e.lineage[:200], e.reliability, e.stance,
-                      " ".join(e.title.split())[:300], e.url[:2000], to_iso(e.published_at or event.published_at or event.event_time), stamp)
+                      " ".join(e.title.split())[:300], e.url[:2000], to_iso(e.published_at or event.published_at or now), stamp)
                      for e in event.evidence],
                 ).rowcount
                 if added > 0 and row is not None:
@@ -298,9 +298,16 @@ class IntelStore:
     # ------------------------------------------------------------------ provider runs
 
     def record_run(self, provider: str, started: datetime.datetime, status: str, result: Optional[Dict[str, Any]] = None,
-                   records: int = 0, covers_from: Optional[datetime.datetime] = None, message: str = "") -> None:
+                   records: int = 0, covers_from: Optional[datetime.datetime] = None, message: str = "",
+                   tolerance: datetime.timedelta = datetime.timedelta(hours=1)) -> None:
+        """Logs a run. `covers_from` is carried on from the run before unless a gap longer than `tolerance` lies between them."""
         result, finished = result or {}, utcnow()
         with self.db.get_connection() as conn:
+            if covers_from:
+                before = conn.execute("SELECT covers_from, finished_at FROM intel_provider_runs WHERE provider = ? AND status = 'OK' AND covers_from IS NOT NULL "
+                                      "ORDER BY id DESC LIMIT 1;", (provider,)).fetchone()
+                if before and parse_time(before["finished_at"]) >= covers_from - tolerance:
+                    covers_from = min(covers_from, parse_time(before["covers_from"]))
             conn.execute(
                 """
                 INSERT INTO intel_provider_runs (provider, started_at, finished_at, status, records, rejected, created, updated, duration_ms, covers_from, message)
@@ -309,22 +316,26 @@ class IntelStore:
                 (provider, to_iso(started), to_iso(finished), status, records, result.get("rejected", 0), len(result.get("created", [])),
                  len(result.get("updated", [])), int((finished - started).total_seconds() * 1000), to_iso(covers_from) if covers_from else None, message[:500]),
             )
+            # The last run of every unbroken stretch stays, because it says which periods were covered
             conn.execute("DELETE FROM intel_provider_runs WHERE provider = ? AND id NOT IN "
-                         "(SELECT id FROM intel_provider_runs WHERE provider = ? ORDER BY id DESC LIMIT 500);", (provider, provider))
+                         "(SELECT id FROM intel_provider_runs WHERE provider = ? ORDER BY id DESC LIMIT 500) AND id NOT IN "
+                         "(SELECT MAX(id) FROM intel_provider_runs WHERE provider = ? AND status = 'OK' GROUP BY covers_from);", (provider, provider, provider))
         self.touch()
 
     def provider_history(self) -> Dict[str, Dict[str, Any]]:
-        """Last run, last success and start of the covered period per provider."""
+        """Last run, last success and the stretches of time that were covered without a gap, per provider."""
         with self.db.get_connection() as conn:
             last = conn.execute("SELECT * FROM intel_provider_runs WHERE id IN (SELECT MAX(id) FROM intel_provider_runs GROUP BY provider);").fetchall()
-            good = {r["provider"]: dict(r) for r in conn.execute(
-                "SELECT provider, MAX(finished_at) AS at, MIN(COALESCE(covers_from, finished_at)) AS covers_from, COUNT(*) AS runs "
-                "FROM intel_provider_runs WHERE status = 'OK' GROUP BY provider;")}
+            covered: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+            for r in conn.execute("SELECT provider, COALESCE(covers_from, finished_at) AS start, MAX(finished_at) AS until FROM intel_provider_runs "
+                                  "WHERE status = 'OK' GROUP BY provider, start ORDER BY until;"):
+                covered[r["provider"]].append((r["start"], r["until"]))
             recent = {r["provider"]: dict(r) for r in conn.execute(
                 "SELECT provider, COUNT(*) AS runs, SUM(status = 'OK') AS ok FROM intel_provider_runs WHERE finished_at >= ? GROUP BY provider;",
                 (to_iso(utcnow() - datetime.timedelta(days=1)),))}
-        return {r["provider"]: {"last_run": dict(r), "last_success": good.get(r["provider"], {}).get("at"),
-                                "covers_from": good.get(r["provider"], {}).get("covers_from"),
+        return {r["provider"]: {"last_run": dict(r), "covered": covered[r["provider"]],
+                                "last_success": covered[r["provider"]][-1][1] if covered[r["provider"]] else None,
+                                "covers_from": covered[r["provider"]][-1][0] if covered[r["provider"]] else None,
                                 "runs_24h": recent.get(r["provider"], {}).get("runs", 0), "ok_24h": recent.get(r["provider"], {}).get("ok", 0) or 0}
                 for r in last}
 

@@ -23,7 +23,8 @@ from backend.core.database import db  # noqa: E402
 
 rng = random.Random(42)
 now = datetime.datetime.now(datetime.timezone.utc)
-LAYERS = [("AIRCRAFT", 0.45), ("VESSEL", 0.40), ("EARTHQUAKE", 0.06), ("CAMERA", 0.05), ("SATELLITE", 0.04)]
+# Only the layers that both interfaces draw as assets, so that both draw the same features
+LAYERS = [("AIRCRAFT", 0.48), ("VESSEL", 0.42), ("CAMERA", 0.05), ("SATELLITE", 0.05)]
 rows = []
 for i in range(count):
     layer = rng.choices([l for l, _ in LAYERS], [w for _, w in LAYERS])[0]
@@ -35,8 +36,7 @@ for i in range(count):
         "velocity_mps": rng.uniform(50, 260) if layer == "AIRCRAFT" else rng.uniform(1, 12) if moving else 0,
         "heading_deg": rng.uniform(0, 360) if moving else 0, "telemetry_status": "LIVE",
         "is_military": int(layer == "AIRCRAFT" and rng.random() < 0.05),
-        "metadata_json": {"title": f"BENCH {i}", "source_network": "Synthetic benchmark", "nac_p": 10,
-                          **({"magnitude": round(rng.uniform(2.5, 6.5), 1)} if layer == "EARTHQUAKE" else {})},
+        "metadata_json": {"title": f"BENCH {i}", "source_network": "Synthetic benchmark", "nac_p": 10},
         "observed_at": (now - datetime.timedelta(seconds=rng.uniform(0, 600))).isoformat(),
     })
 start = datetime.datetime.now()

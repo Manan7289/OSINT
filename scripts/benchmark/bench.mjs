@@ -1,5 +1,6 @@
 // Browser and API benchmark. Runs one identical scenario against any version of the interface.
-//   node scripts/benchmark/bench.mjs --repo <checkout> --out result.json [--sizes 1000,5000,10000] [--vendor <npm-dir>]
+//   node scripts/benchmark/bench.mjs --repo <checkout> --out result.json [--sizes 1000,5000,10000] [--vendor <npm-dir>] [--grouping off]
+// --grouping off makes the new interface draw every asset one by one, as the old one does.
 // --vendor serves the pinned unpkg.com files from disk when the machine cannot reach unpkg.com.
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -73,13 +74,14 @@ async function run(size) {
     await sleep(1500);
     out.network_at_load = { requests: net.requests, external: net.external, kilobytes: Math.round(net.kilobytes) };
 
+    if (arg('grouping') === 'off') { await page.evaluate(async () => { (await import('/assets/store.js')).set({ overlays: { grouping: false } }); }); await sleep(300); }
     Object.assign(out, await page.evaluate(async () => {
       const frame = () => new Promise(r => requestAnimationFrame(r));
       const timed = async fn => { const t = performance.now(); fn(); await frame(); await frame(); return performance.now() - t; };
       const median = xs => +xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)].toFixed(1);
       const g = window.globeMap, result = {};
       const many = async fn => { const xs = []; for (let i = 0; i < 5; i++) xs.push(await timed(() => fn(i))); return median(xs); };
-      result.refresh_render_ms = await many(() => g.renderLayers());
+      result.refresh_render_ms = await many(() => (g.setLayers ? g.setLayers(g.layersData) : g.renderLayers()));
       result.toggle_layer_ms = await many(i => g.toggleLayer('VESSEL', i % 2 === 1));
       g.toggleLayer('VESSEL', true);
       result.dom_nodes = document.getElementsByTagName('*').length;
@@ -113,6 +115,7 @@ async function run(size) {
       await sleep(1500);
       out.globe_3d = await page.evaluate(async () => {
         const g = window.globeMap.globe3D; const xs = []; const calls = [];
+        window.globeMap.globe?.wake?.(6000);      // the new globe rests when nothing moves
         let last = performance.now(), i = 0; const end = last + 4000;
         while (performance.now() < end) {
           g.pointOfView({ lat: 20, lng: (i++ * 2) % 360 - 180, altitude: 2 });

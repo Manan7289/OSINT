@@ -172,12 +172,12 @@ class IntelEvent:
         if self.event_time.year < 1970 or self.event_time > now + datetime.timedelta(days=2):
             raise ValueError("implausible event time")
 
-    def known_at(self) -> datetime.datetime:
-        """When this first became public. Never before the event itself."""
+    def known_at(self, now: Optional[datetime.datetime] = None) -> datetime.datetime:
+        """When this first became public, never before the event itself. Without any date: now."""
         dates = [e.published_at for e in self.evidence if e.published_at]
         if self.published_at:
             dates.append(self.published_at)
-        return max(min(dates), self.event_time) if dates else self.event_time
+        return max(min(dates), self.event_time) if dates else max(now or utcnow(), self.event_time)
 
     def payload(self) -> Dict[str, Any]:
         """The stored form. Evidence is stored separately."""

@@ -35,18 +35,23 @@ SIGNIFICANCE = 0.01
 # Rating phrases used by fact-checkers. Checked in order: the hedged forms contain the plain ones.
 _RATINGS = [
     ("MISLEADING", r"mislead|missing context|lacks? context|out of context|partly false|partially false|half[- ]?true|half[- ]?false|mixture|mostly false|distort|exaggerat|cherry|"
-                   r"enga[nñ]os|trompeur|irref[uü]hrend|parcialmente|partiellement|teilweise|falta contexto|fuorviante|enganos|भ्रामक|вводит в заблуждение|مضلل"),
+                   r"enga[nñ]os|trompeur|irref[uü]hrend|parcialmente|partiellement|teilweise|falta contexto|barely true|not (?:entirely|completely|quite|fully|wholly) (?:true|correct|accurate)|fuorviante|enganos|भ्रामक|вводит в заблуждение|مضلل"),
+    ("FALSE", r"^\W*(?:false|fake|falso|falsa|faux|falsch)\b"),
     ("UNVERIFIED", r"unproven|unverified|unsupported|no evidence|not enough|research in progress|unconfirmed|sin pruebas|non prouv|unbelegt|inconclusive|недоказан"),
-    ("FALSE", r"\bfalse\b|\bfake\b|pants on fire|incorrect|inaccurate|\bwrong\b|\bhoax\b|\bscam\b|fabricat|doctored|altered|debunk|not true|untrue|"
+    ("FALSE", r"\bfalse\b|\bfake\b|pants on fire|incorrect|inaccurate|\bwrong\b|\bhoax\b|\bscam\b|fabricat|doctored|altered|debunk|not (?:true|correct|accurate)|untrue|"
               r"\bfals[oa]s?\b|\bfaux\b|\bfausse?\b|\bfalsch\b|gef[aä]lscht|\bbulo\b|गलत|फर्जी|झूठ|ложь|неправда|фейк|كاذب|زائف|خاطئ|虚假|假的|錯誤|错误"),
     ("TRUE", r"\btrue\b|\bcorrect\b|accurate|verdader|\bvrai\b|\brichtig\b|\bwahr\b|\bcierto\b|सही|правда|صحيح|属实"),
 ]
+_NEGATION = re.compile(r"\b(?:not|no|never|nicht|kein\w*|pas|non|n[aã]o|nunca|jamais|не|नहीं|غير|ليس|ليست)\b|n't\b|नहीं|不|没|沒")
 
 
 def classify_rating(text: str) -> str:
     """Maps a fact-checker's own wording to a verdict. Unknown wording is never guessed."""
     lowered = " ".join((text or "").lower().split())
-    return next((verdict for verdict, pattern in _RATINGS if re.search(pattern, lowered)), "INSUFFICIENT_EVIDENCE")
+    verdict = next((verdict for verdict, pattern in _RATINGS if re.search(pattern, lowered)), "INSUFFICIENT_EVIDENCE")
+    if verdict == "TRUE" and _NEGATION.search(lowered):
+        return "INSUFFICIENT_EVIDENCE"  # "no es cierto" contains the word for true
+    return verdict
 
 
 def combined_verdict(reviews: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
@@ -218,7 +223,7 @@ class ClaimDesk:
                     ).rowcount
         return {"created": created, "reviews": reviewed, "rejected": rejected}
 
-    def set_region(self, claim_id: str, region_id: str, role: str, basis: str, evidence_url: str) -> None:
+    def set_region(self, claim_id: str, region_id: str, role: str, basis: str, evidence_url: str, now: Optional[datetime.datetime] = None) -> None:
         if role not in ROLES:
             raise ValueError(f"role must be one of {', '.join(ROLES)}")
         if not geography.region(region_id):
@@ -229,7 +234,7 @@ class ClaimDesk:
             if not conn.execute("SELECT 1 FROM intel_claims WHERE claim_id = ?;", (claim_id,)).fetchone():
                 raise NotFoundError("Claim not found")
             conn.execute("INSERT OR REPLACE INTO intel_claim_regions VALUES (?, ?, ?, ?, ?, ?);",
-                         (claim_id, region_id, role, basis.strip()[:500], evidence_url[:2000], to_iso(utcnow())))
+                         (claim_id, region_id, role, basis.strip()[:500], evidence_url[:2000], to_iso(now or utcnow())))
 
     def list(self, at: Optional[datetime.datetime] = None, region: Optional[str] = None, role: Optional[str] = None,
              verdict: Optional[str] = None, text: str = "", limit: int = 200) -> List[Dict[str, Any]]:
@@ -240,14 +245,15 @@ class ClaimDesk:
             for r in conn.execute("SELECT * FROM intel_claim_reviews WHERE review_date <= ? ORDER BY review_date;", (stamp,)):
                 if r["claim_id"] in claims:
                     claims[r["claim_id"]]["reviews"].append(dict(r))
-            for r in conn.execute("SELECT * FROM intel_claim_regions;"):
+            # The subject follows from the text itself. Where a claim started or spread counts from the day it was recorded.
+            for r in conn.execute("SELECT * FROM intel_claim_regions WHERE role = 'SUBJECT' OR created_at <= ?;", (stamp,)):
                 if r["claim_id"] in claims:
                     claims[r["claim_id"]]["regions"].append({k: r[k] for k in ("region_id", "role", "basis", "evidence_url")})
         needle, result = text.lower().strip(), []
         for claim in claims.values():
             if not claim["reviews"]:
                 continue  # nothing was published about it yet
-            if region and not any(r["region_id"].split("-")[0] == region.split("-")[0] and (role is None or r["role"] == role) for r in claim["regions"]):
+            if region and not any((r["region_id"] == region or r["region_id"].startswith((f"{region}-", f"{region}/"))) and (role is None or r["role"] == role) for r in claim["regions"]):
                 continue
             if needle and needle not in claim["text"].lower():
                 continue

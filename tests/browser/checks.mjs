@@ -76,6 +76,18 @@ export const checks = {
     assert.ok(new Date(end.at) - new Date(end.newest) < 86400000 * 1.5, 'the events belong to the last chosen moment');
   },
 
+  async the_inspector_keeps_what_was_opened_last({ open }) {
+    const page = await open(), title = () => page.textContent('#inspector-title');
+    const show = id => page.evaluate(v => { import('/assets/inspector.js').then(m => { m.open({ type: 'region', id: v }); }); }, id);
+    await page.route('**/intel/regions/BR?**', async route => { await sleep(500); await route.continue().catch(() => {}); });
+    await show('BR'); await sleep(80); await show('JP');
+    await page.waitForFunction(() => /Coverage/.test(document.querySelector('#inspector-body').textContent)); await sleep(700);
+    assert.equal(await title(), 'Japan');
+    // New data that arrives while an area is loading must not bring the former one back
+    await show('BR'); await sleep(80); await page.evaluate(() => import('/assets/store.js').then(m => m.announce('summary')));
+    await page.waitForFunction(() => /Coverage/.test(document.querySelector('#inspector-body').textContent)); assert.equal(await title(), 'Brazil');
+  },
+
   async an_outage_is_shown_and_the_last_data_stays({ open, problems }) {
     const page = await open(), before = await inPage(page, ({ data }) => data.events.length);
     await page.route('**/api/**', route => route.abort()); await page.click('[data-hours="72"]');
