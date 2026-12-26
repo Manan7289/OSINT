@@ -2,8 +2,11 @@
 
 LocalOSINT is a self-hosted workstation for open-source intelligence work. It collects public
 records about domains, addresses, companies and vulnerabilities, links them into a graph where
-every relationship points back to its evidence, and shows aircraft, vessels, satellites and
-natural hazards on a map. It runs as one Python process with an SQLite database on your own machine.
+every relationship points back to its evidence, and shows what public sources report from around the
+world on a map: conflicts, protests, disasters, outages, outbreaks, aircraft, ships and satellites. It
+runs as one Python process with an SQLite database on your own machine.
+
+![World view with invented sample data](docs/images/map.png)
 
 ## The problem
 
@@ -27,13 +30,29 @@ Case data stays on your computer; only the lookups themselves leave it.
   reports are assembled from stored claims and cite their evidence.
 - Export as JSON, CSV, STIX 2.1, PROV-style JSON and FollowTheMoney-style JSON lines.
 
-**Map**
-- 2D map and 3D globe with aircraft (OpenSky, ADSB.lol), vessels (Digitraffic), satellites (CelesTrak
-  elements propagated with SGP4), hazards (USGS, NASA EONET) and traffic cameras (Caltrans).
+**World view**
+- Ten categories of events on a flat map and a globe that always show the same data. Colour is the category,
+  strength the activity, texture the confidence. An area is only filled when the reports support it.
+- Click a country or state for a summary, trends, events, evidence, contradictions, gaps and a
+  comparison with earlier periods. Compare several areas side by side.
+- Every event lists its sources. Copies of one agency text count as one source.
+- News from public feeds, joined into stories, with changed headlines kept.
+- Fact-checked claims with the verdict and link of each publisher, and a cautious measure of unusual
+  misinformation that says "insufficient evidence" when that is the case.
+- Replay that shows only what was known at that moment.
+- Watchlists with alerts, bookmarks, notes, saved filters and layouts, a daily briefing, and export as
+  PDF, CSV, JSON and GeoJSON.
+- A panel with the state, age and limits of every source. Missing data is shown as missing.
+
+How the numbers come about is in [docs/METHODOLOGY.md](docs/METHODOLOGY.md), the sources and their
+limits in [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
+**Tracked assets**
+- Aircraft (OpenSky, ADSB.lol), vessels (Digitraffic), satellites (CelesTrak elements propagated with
+  SGP4) and traffic cameras (Caltrans), with their track, neighbours and case links in the inspector.
 - Matching of vessels and aircraft against the OFAC SDN list.
 - Scheduled sweeps every 15 minutes that report what changed: sanctions matches, emergency squawks,
-  geofence entries, reporting gaps and an overall escalation score.
-- Replay of stored positions, and proximity search around an asset.
+  entries into watch zones, reporting gaps and a score of how much changed.
 - Alerts in the browser over server-sent events, and optionally through Telegram or Discord.
 
 **Images**
@@ -41,15 +60,14 @@ Case data stays on your computer; only the lookups themselves leave it.
 - Face detection with automatic blurring.
 - Comparison of one face against a gallery of people whose consent has been recorded.
 
-When a live feed cannot be reached, its layer falls back to bundled sample data labelled
-`OFFLINE_BOOTSTRAP` on the map and `[Sample data]` in sweep results. A few sample cameras are
-always listed next to the live ones, with the same label.
+Sample data is separate. It appears only after "Show sample data" in the menu, under a banner, and never
+counts in live figures, scores or alerts. The API marks bundled assets as `OFFLINE_BOOTSTRAP`.
 
 ## Stack
 
 Python 3.10+, FastAPI, SQLite (WAL, FTS5, R*Tree), httpx, NumPy, OpenCV with the YuNet and SFace ONNX
-models, Pillow, sgp4 and cryptography. The frontend is plain JavaScript with Leaflet, Globe.gl,
-Cytoscape, marked and DOMPurify. There is no build step.
+models, Pillow, sgp4, ReportLab and cryptography. The page is plain JavaScript modules with Leaflet, Globe.gl,
+Cytoscape, marked and DOMPurify, all bundled. There is no build step.
 
 ## Architecture
 
@@ -58,6 +76,7 @@ Browser (frontend/)
    |  REST and server-sent events
 FastAPI (backend/main.py), behind a Host, Origin and body-size check
    |
+   |-- intel/        events, news, claims: sources, scoring, storage, replay
    |-- collectors/   lookups, live feeds, sanctions list, sweeps
    |-- nlp/          observable extraction and file forensics
    |-- visual/       face detection, blurring, consent-gated comparison
@@ -69,6 +88,7 @@ FastAPI (backend/main.py), behind a Host, Origin and body-size check
 
 Lookups run asynchronously. Blocking work such as feeds, image analysis and SQLite-heavy sweeps runs
 in worker threads. Outbound lookups pass a rate limiter, a circuit breaker and an SSRF guard.
+More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Setup
 
@@ -82,8 +102,11 @@ python run.py
 ```
 
 Then open http://127.0.0.1:8000. On Windows, `install.bat` and `start.bat` do the same.
-The face models are included in the repository (37 MB). The browser loads the map libraries from
-unpkg.com and map tiles from their providers.
+The face models, map libraries and boundaries are included in the repository. The page loads nothing from
+the internet, unless you choose a street or satellite background in the settings.
+
+Most sources need no key. Three optional ones do: ReliefWeb, ACLED and Google Fact Check Tools. `.env.example`
+says where to get the keys. An existing database is upgraded at the first start without losing records.
 
 Configuration is optional: copy `.env.example` to `.env`. The main settings are
 
@@ -94,14 +117,24 @@ Configuration is optional: copy `.env.example` to `.env`. The main settings are
 | `LOCALOSINT_SECRET_KEY` | none | Encrypts stored API keys. Without it a random key file is created |
 | `LOCALOSINT_ALLOWED_HOSTS` | none | Extra host names the server may be reached under |
 | `LOCALOSINT_TRACK_RETENTION_DAYS` | `0` | Days of positions to keep. 0 keeps everything |
-| `OFFLINE_MODE` | `false` | Never contact outside services |
+| `LOCALOSINT_INTEL_RETENTION_DAYS` | `120` | Days to keep events and articles. 0 keeps everything |
+| `OFFLINE_MODE` | `false` | Never contact outside services. The page can also switch this |
 
 ## Usage
 
-The first start creates a small demonstration case. Pick a case at the top right, search it, and select
-a result or a map marker to inspect it. The left panel switches layers, starts a sweep and lists
-changes. "Draw Geofence" adds a watch zone and "Visual Studio" analyses an image. New cases and
-lookups are started through the API.
+Open the menu and choose "Show sample data" to look around without any source. In live mode the first
+readings take a minute or two. The Sources panel shows how far they are.
+
+- **Left:** layers and filters, events, news, fact-checks, watchlists and zones, sweeps, sources, saved items.
+- **Centre:** the map or the globe. Click an area, an event or an asset.
+- **Right:** what is known about the selection, with its evidence.
+- **Bottom:** activity per category over time. Drag to go back to an earlier moment, or press play.
+- **Search** (Ctrl K) finds places, events, assets, case entities and every command. Press `?` for the shortcuts.
+
+The first start also creates a small demonstration case. Pick a case at the top right to link assets to it. New
+cases and lookups are started through the API.
+
+District borders are optional: `python scripts/import_districts.py IN districts.geojson` adds them for one country.
 
 ## API examples
 
@@ -130,6 +163,11 @@ curl -s "http://127.0.0.1:8000/api/workspaces/$WS/export?format=stix"
 curl -s -X POST http://127.0.0.1:8000/api/v1/sweeps/run
 curl -s "http://127.0.0.1:8000/api/v1/geospatial/layers?layers=VESSEL,AIRCRAFT"
 
+# Areas with activity in the last week, and one country with its evidence
+curl -s "http://127.0.0.1:8000/api/v1/intel/regions?hours=168"
+curl -s "http://127.0.0.1:8000/api/v1/intel/regions/SD?hours=168"
+curl -s "http://127.0.0.1:8000/api/v1/intel/export?format=geojson&hours=168"
+
 # Analyse an image. Faces are blurred unless blur_bystanders is false
 curl -s -X POST http://127.0.0.1:8000/api/v1/visual/analyze -F file=@photo.jpg
 ```
@@ -142,8 +180,8 @@ frontend/       index.html and assets/
 data/bootstrap/ sample data for offline use
 data/models/    face detection and recognition models
 tests/          pytest suite
-scripts/        PowerShell install, start and stop scripts
-docs/           planning documents from earlier versions; not a description of the current code
+scripts/        start scripts for Windows, benchmark, tools for boundaries
+docs/           methodology, sources, architecture, benchmarks, and planning documents of earlier versions
 run.py          starts the server
 ```
 
@@ -153,10 +191,10 @@ run.py          starts the server
 python -m pytest
 ```
 
-The suite needs no network access. It covers storage, connectors against canned responses, the SSRF
-guard, feed parsing, sweeps, API validation, exports, and the blur and consent rules. A syntax check
-of the frontend scripts runs if Node.js is installed. Live services and browser behaviour are not
-covered by automated tests.
+The suite needs no network access. It covers storage and migrations, connectors and event sources against canned
+responses, scoring, replay, the SSRF guard, sweeps, API validation, exports, and the blur and consent rules. With
+Node.js and Playwright installed it also checks the page in Chromium: equal filters in both views, replay, late
+answers, outages, screen sizes, contrast and keyboard use. Live services are not covered by automated tests.
 
 ## Ethics and privacy
 
@@ -174,7 +212,10 @@ covered by automated tests.
 - There is no login. Anyone who can reach the port can use it, so do not expose it to a network.
 - 18 further connectors are listed in the catalogue but not implemented. Running them reports `SKIPPED`.
 - Bundled vessels, aircraft, cameras and sanctions entries are illustrative and unverified. Never rely on them.
-- In the inspector, the confidence bars for map assets are placeholders, and merges can only be undone through the API.
+- The event sources are tested with canned responses. See [docs/PROVIDERS.md](docs/PROVIDERS.md) for what has been read live.
+- Public fact-check data rarely says where a claim spread, so the misinformation measure stays empty for most areas.
+- News is matched by words within one language. Reports in different languages are not joined.
+- District borders are not bundled, and areas are shaded per country and state only.
 - Camera entries link to their source. Frames are not fetched.
 - C2PA support only detects a marker and does not validate signatures. GNSS interference zones are a
   heuristic based on reported position accuracy.
@@ -188,4 +229,6 @@ covered by automated tests.
 ## License
 
 No license file has been added yet, so the code is not licensed for reuse. The bundled face models
-come from the OpenCV Zoo and have their own licences.
+come from the OpenCV Zoo and have their own licences. Bundled libraries are listed in
+`frontend/assets/vendor/`, the typeface Atkinson Hyperlegible Next is under the SIL Open Font License, and boundaries
+are from Natural Earth (public domain).

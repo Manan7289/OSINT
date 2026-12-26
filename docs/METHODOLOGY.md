@@ -1,0 +1,120 @@
+# How the map comes to its colours
+
+Every formula is in `backend/intel/scoring.py`, `backend/intel/claims.py` and `backend/intel/news.py`. They are plain functions with
+tests. No language model and no trained classifier takes part, and no number in the interface is preset.
+
+## Four things that are never mixed
+
+| Property | Question | Shown as |
+|---|---|---|
+| Severity | How bad was the event? | Size of the marker |
+| Confidence | How well is it evidenced? | Edge of the marker, texture of the area |
+| Source reliability | How good is this source usually? | Grade A to F next to each source |
+| Freshness | How recent is it? | Fading, and the age in hours |
+
+The category is the colour. The activity of an area is the strength of its colour.
+
+## Events and evidence
+
+An event carries one or more pieces of evidence. Each names its publisher, link, date, grade, and its **original source**. Reports that go
+back to one original source count once, however many outlets republished them.
+
+**Confidence** combines the independent sources: `1 − ∏(1 − w)`, with `w` = 0.90, 0.65, 0.40, 0.20 and 0.15 for grades A, B, C, D and F.
+Sources that contradict the event lower the result by their own combined weight. From 0.85 it is called high, from 0.60 medium, below that
+low. The number ranks evidence. It is not the probability that the event happened.
+
+**Severity** goes from 0 to 1. Each adapter documents its rule and stores it with the event (`severity_basis`), for example magnitude and
+depth, the alert level of GDACS, or the size of the drop in connectivity.
+
+**Precision** is taken over from the source and never improved. Only `EXACT` and `CITY` are drawn as a point. An event that is only known
+to be somewhere in a country appears in the lists and in the country, but not as a marker.
+
+**Peaceful and violent** protest are separate values. A demonstration without a report of violence is never counted as violent. "Not
+stated" stays "not stated".
+
+**The same event from two providers** is joined if category, type, time and place agree within fixed limits.
+
+## Freshness
+
+`decay = 0.5 ^ (age / half-life)`. The half-lives per category can be changed in the settings. Up to one half-life an event is fresh, up
+to three it is ageing, after that outdated. Outdated areas are drawn in grey. An event that is still going on ages from its last update.
+
+## Areas
+
+`activity = 1 − e^(−Σ severity × decay / 3)`, shown in four steps: low, moderate, high, very high.
+
+An area is filled only when the reports support it:
+
+- a source documents the event for the whole area, such as an outage measured for a country, or
+- there are enough events in enough separate places: 3 events in 3 places more than 60 km apart for a country, 2 in 2 for a state.
+
+Otherwise the events are shown as points and the inspector says why the area has no fill. One incident never colours a country.
+
+The most active category fills the area and the second outlines it on the inside. Further ones appear as badges at the name.
+
+**No data is not calm.** Each source keeps a record of the stretches of time it was read without a gap. If no working source covers a category for the period, the interface says that nothing can be said. A trend is
+only given if the same sources covered both periods, and a change must exceed two standard deviations of the counts (`2√(a+b)`).
+
+## News
+
+Articles are joined into a story when title and text share enough words (mean of both Dice coefficients at least 0.45) and do not name
+different countries. Within a story, articles count as one original source if they credit the same agency or if their texts are almost the
+same. Changes of a headline are kept with their time. Only headline, summary, date and link are stored.
+
+The comparison works on words. It finds copies and close reports within one language, and does not match reports across languages.
+
+## Fact-checked claims
+
+Verdicts come from named fact-checkers. Their own wording is mapped with a fixed list to false, misleading, true or unverified. Wording that
+is not on the list, or that negates a word for "true", becomes "insufficient evidence" and is never guessed. The newest review of each publisher counts. If independent
+publishers disagree, the claim is disputed.
+
+A claim can have three kinds of place, which are kept apart: where it **started**, where it **spread**, and what it is **about**. Only a
+recorded spread counts for an area, and it needs a stated basis and a link. The publisher's country, the subject and the language never count
+as spread. Public fact-check data rarely states where a claim spread, so expect "insufficient evidence" for most areas. That is the
+honest result.
+
+**Elevated misinformation** needs all of these in the last 28 days:
+
+1. at least 5 separate claims rated false or misleading that are recorded as having spread in the area,
+2. from at least 2 independent fact-checkers,
+3. at least 10 reviews of any verdict in the 168 days before, to compare with,
+4. a count that chance explains in less than 1 % of cases (Poisson, one-sided), against the average of the six earlier periods. If fact-checkers
+   published more everywhere, the expected count grows with their output.
+
+If one of the first three is missing, the inspector lists which one and by how much. Article counts, opinions, sentiment, keywords and
+automatic predictions are never used.
+
+## Breaking events
+
+A report is marked for its first 6 hours if the event is less than 48 hours old. It is **confirmed** when two original sources carry it and
+severity is at least 0.4, or when the agency that measures such events rates it at least 0.7. A severe report from one other source is
+**developing**.
+
+## Replay
+
+Each record keeps the time at which it became known here. A replayed moment shows only what was known then, with the text, severity,
+sources and verdicts of that time. Records loaded later for an earlier day appear from their publication time, or from the time they were
+loaded if the source gives none. Your own entries count from the moment you recorded them, unless their evidence carries an earlier date.
+
+## Data states
+
+| State | Meaning |
+|---|---|
+| Live | Read on schedule from a working source |
+| Cached | From an earlier reading, because the source cannot be reached now |
+| Stale | The last successful reading is too long ago for this source |
+| Historical | A replayed moment |
+| Derived | Worked out here from other data |
+| Sample | Invented, in a separate database, never part of live figures, alerts or exports |
+| Unavailable | No source has delivered anything |
+
+## Limits
+
+- The world is seen through its sources. Countries with many reporters show more events than countries with few. Compare an area with its own
+  past rather than with other areas.
+- Machine-read events (GDELT) contain wrong places, wrong types and old news. They are graded C and need several articles. GDELT does not
+  separate copies from own reporting, so all its articles count as one source and its events stay at low confidence until another
+  source confirms them.
+- Severities of different categories are not comparable in a strict sense.
+- Boundaries come from Natural Earth and show who holds an area in practice. They are no statement on legal claims.

@@ -21,12 +21,28 @@ export function cluster(items, scale, cell, least) {
   return { singles, groups };
 }
 
+/** Joins groups and items whose marks would still cover each other, the largest first, so every number stays readable. */
+export function separate({ singles, groups }, scale, distance) {
+  const reach = distance / scale, cells = new Map(), kept = [];
+  const all = [...groups.sort((a, b) => b.items.length - a.items.length), ...singles.map(item => ({ x: item.x, y: item.y, lat: item.lat, lon: item.lon, items: [item] }))];
+  for (const g of all) {
+    const cx = Math.floor(g.x / reach), cy = Math.floor(g.y / reach); let near = null;
+    for (let i = -1; i <= 1 && !near; i++) for (let j = -1; j <= 1 && !near; j++) near = cells.get((cx + i) * 1e6 + cy + j)?.find(k => Math.hypot(k.x - g.x, k.y - g.y) < reach);
+    if (near) { near.items = near.items.concat(g.items); continue; }
+    const cell = cx * 1e6 + cy, found = cells.get(cell);
+    if (found) found.push(g); else cells.set(cell, [g]);
+    kept.push(g);
+  }
+  return { singles: kept.filter(g => g.items.length === 1).map(g => g.items[0]), groups: kept.filter(g => g.items.length > 1) };
+}
+
 /** Grouping again is only needed when the items or the scale changed. */
 const kept = {};
-function grouped(name, items, scale, cell, least) {
+function grouped(name, items, scale, cell, least, distance) {
   const last = kept[name];
   if (last && last.items === items && last.scale === scale && performance.now() - last.at < 5000) return last.result;
-  return (kept[name] = { items, scale, at: performance.now(), result: cluster(items, scale, cell, least) }).result;
+  const found = cluster(items, scale, cell, least);
+  return (kept[name] = { items, scale, at: performance.now(), result: distance ? separate(found, scale, distance) : found }).result;
 }
 
 /** Draws every marker and returns where they are, the topmost last. `view.at` gives the position of an item, or null if it is out of sight. */
@@ -49,7 +65,7 @@ export function paintMarks(c, view, scene) {
   for (const g of assets.groups) stamp(g, groupSprite(g.items.length, ratio), 14, { type: 'assets', records: g.items });
 
   if (state.overlays.events) {
-    const events = grouped('events', scene.eventItems, scale, 36, 2);
+    const events = grouped('events', scene.eventItems, scale, 36, 2, 34);
     for (const g of events.groups) {
       const counts = {}; for (const i of g.items) counts[i.e.category] = (counts[i.e.category] || 0) + 1;
       c.globalAlpha = state.opacity.events; stamp(g, clusterSprite(counts, g.items.length, ratio), 17, { type: 'events', records: g.items.map(i => i.e) });

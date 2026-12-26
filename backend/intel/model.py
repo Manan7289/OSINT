@@ -19,7 +19,7 @@ UTC = datetime.timezone.utc
 CATEGORIES: Dict[str, Dict[str, Any]] = {
     "CONFLICT": {"label": "Armed conflict", "colour": "#d60e0c", "half_life_hours": 72,
                  "description": "Reported fighting, shelling, air strikes and other organised violence."},
-    "UNREST": {"label": "Civil unrest", "colour": "#cf773c", "half_life_hours": 48,
+    "UNREST": {"label": "Civil unrest", "colour": "#ee6c1c", "half_life_hours": 48,
                "description": "Demonstrations, strikes and riots. Peaceful and violent events are kept apart."},
     "MISINFORMATION": {"label": "Misinformation", "colour": "#704ed0", "half_life_hours": 336,
                        "description": "Unusually many claims rated false by independent fact-checkers."},
