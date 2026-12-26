@@ -275,3 +275,34 @@ def test_blank_lines_before_the_xml_declaration_are_tolerated(monkeypatch):
     item = b"<item><title>T</title><link>https://x.example/1</link><pubDate>Tue, 10 Mar 2026 10:00:00 GMT</pubDate></item>"
     monkeypatch.setattr(feed, "get", lambda *a, **k: b'\n\n<?xml version="1.0" encoding="utf-8"?><rss><channel>' + item + b"</channel></rss>")
     assert [a["title"] for a in feed.fetch()] == ["T"]
+
+
+UNDECLARED = b"""<?xml version="1.0" encoding="UTF-8"?><!-- <rss> -->
+<rss xmlns:atom="http://www.w3.org/2005/Atom" version="2.0"><channel><atom:link href="https://x.example/feed" rel="self"/>
+<item><title>A claim &#8211; checked</title><link>https://x.example/1</link><pubDate>Tue, 10 Mar 2026 10:00:00 +0000</pubDate>
+<dc:creator><![CDATA[Desk]]></dc:creator><content:encoded><![CDATA[<p>Text with <o:p>its own</o:p> tags</p>]]></content:encoded>
+<media:content url="https://x.example/1.jpg" medium="image"/><snf:analytics><![CDATA[<script></script>]]></snf:analytics></item></channel></rss>"""
+
+
+def feed_from(monkeypatch, data):
+    feed = NewsFeed({"id": "x", "name": "X", "url": "https://x.example/feed"})
+    monkeypatch.setattr(feed, "get", lambda *a, **k: data)
+    return feed
+
+
+def test_a_feed_with_undeclared_prefixes_is_read(monkeypatch):
+    """The fault in PolitiFact's feed: content, dc, media and snf are used but never declared."""
+    article, = feed_from(monkeypatch, UNDECLARED).fetch()
+    assert (article["title"], article["url"], article["credit"]) == ("A claim \u2013 checked", "https://x.example/1", "Desk")
+    assert parse_time(article["published_at"]) == datetime.datetime(2026, 3, 10, 10, tzinfo=datetime.timezone.utc)
+
+
+@pytest.mark.parametrize("data", [
+    UNDECLARED.replace(b"</channel>", b""),
+    UNDECLARED.replace(b"&#8211;", b"&"),
+    UNDECLARED.replace(b"<!-- <rss> -->", b'<!DOCTYPE rss [<!ENTITY a "aaaa">]>').replace(b"&#8211;", b"&a;"),
+    UNDECLARED[:-40],
+])
+def test_other_faults_are_still_refused(monkeypatch, data):
+    with pytest.raises(ProviderError, match="cannot be read"):
+        feed_from(monkeypatch, data).fetch()

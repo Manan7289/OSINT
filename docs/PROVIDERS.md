@@ -26,7 +26,7 @@ panel shows an error rather than an empty result.
 ## News and fact-checks
 
 News feeds: UN News, BBC, Al Jazeera, Deutsche Welle (English, Spanish), France 24 (English, French), The Guardian, NPR, The Hindu.
-Fact-check feeds: Full Fact, Snopes, PolitiFact, BOOM, Alt News. The list is in `data/config/news_feeds.json`. Copy it to
+Fact-check feeds: Full Fact, Snopes, PolitiFact, BOOM, Alt News. PolitiFact uses XML prefixes it does not declare. That one fault is repaired, any other broken feed is refused. The list is in `data/config/news_feeds.json`. Copy it to
 `news_feeds.local.json` to change it. Only headline, summary, date and link are stored, and the rights stay with the publisher.
 
 [Google Fact Check Tools](https://developers.google.com/fact-check/tools/api/reference/rest/v1alpha1/claims/search) needs a free API key and delivers claims

@@ -19,6 +19,7 @@ import unicodedata
 import urllib.parse
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from xml.parsers import expat
 
 from defusedxml import ElementTree
 
@@ -67,11 +68,49 @@ def _tag(element: Any) -> str:
     return element.tag.rsplit("}", 1)[-1].lower()
 
 
+_UNBOUND_PREFIX = expat.errors.codes[expat.errors.XML_ERROR_UNBOUND_PREFIX]
+
+
+def _read_xml(data: bytes) -> Any:
+    """Parses a feed. One fault is repaired: prefixes such as `dc:` that the feed uses without declaring them."""
+    try:
+        return ElementTree.fromstring(data)
+    except ElementTree.ParseError as exc:
+        if exc.code != _UNBOUND_PREFIX:
+            raise
+        try:
+            repaired = _declare_prefixes(data)
+        except expat.ExpatError:
+            raise exc from None  # broken in other ways too
+        return ElementTree.fromstring(repaired)
+
+
+def _declare_prefixes(data: bytes) -> bytes:
+    """Declares every undeclared prefix on the root element. The names are only labels here: the reader ignores namespaces."""
+    parser = expat.ParserCreate()  # without namespaces, so it reads past the fault
+    root: List[Any] = []
+    used: Set[str] = set()
+
+    def start(name: str, attributes: Dict[str, str]) -> None:
+        if not root:
+            root.extend([parser.CurrentByteIndex + 1 + len(name.encode("utf-8")), attributes])
+        used.update(n.split(":", 1)[0] for n in (name, *attributes) if ":" in n)
+
+    def refuse(*_: Any) -> None:
+        raise ValueError("Entities are not allowed")
+
+    parser.StartElementHandler, parser.EntityDeclHandler = start, refuse
+    parser.Parse(data, True)
+    position, attributes = root
+    missing = sorted(p for p in used - {"xml", "xmlns"} if f"xmlns:{p}" not in attributes)
+    return data[:position] + "".join(f' xmlns:{p}="urn:undeclared:{p}"' for p in missing).encode("utf-8") + data[position:]
+
+
 def parse_feed(data: bytes, feed: Dict[str, Any], now: Optional[datetime.datetime] = None) -> List[Dict[str, Any]]:
     """Reads RSS 2.0, RSS 1.0 (RDF) and Atom. Entries without a date are skipped: they cannot be placed in time."""
     now = now or utcnow()
     articles = []
-    for item in ElementTree.fromstring(data).iter():
+    for item in _read_xml(data).iter():
         if _tag(item) not in ("item", "entry"):
             continue
         fields: Dict[str, str] = {}
