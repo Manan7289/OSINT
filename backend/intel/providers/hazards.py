@@ -67,7 +67,8 @@ class NasaEonet(Provider):
     reliability = "A"
     interval_minutes = 30
     covers_days = 14
-    coverage = "Curated natural events. Not complete: many small fires and floods are missing, and US wildfires are over-represented."
+    delay_days = 5
+    coverage = "Curated natural events, listed about five days late. Not complete: many small fires and floods are missing, and US wildfires are over-represented."
     licence = "NASA open data"
     homepage = "https://eonet.gsfc.nasa.gov/"
     url = "https://eonet.gsfc.nasa.gov/api/v3/events?status=all&days=14&limit=800"
@@ -101,12 +102,12 @@ class NasaEonet(Provider):
         upstream = source.get("id") or "EONET"
         return IntelEvent(
             provider=self.id, native_id=str(record["id"]), category=kind[0], event_type=kind[1], title=record["title"],
-            summary=record.get("description") or "", event_time=start, published_at=start, updated_at=latest,
+            summary=record.get("description") or "", event_time=start, updated_at=latest,
             ends_at=closed, status="ENDED" if closed else "ONGOING", lat=float(lat), lon=float(lon), geometry=footprint,
             precision=precision, severity=severity, severity_basis=basis, url=link,
             measures={k: v for k, v in {"size": value, "unit": last.get("magnitudeUnit"), "positions": len(geometry)}.items() if v},
             # EONET passes on reports of other agencies, so the agency is the original source
-            evidence=[Evidence(f"NASA EONET ({upstream})", upstream.lower(), "A", link, record["title"], start)],
+            evidence=[Evidence(f"NASA EONET ({upstream})", upstream.lower(), "A", link, record["title"])],
         )
 
 

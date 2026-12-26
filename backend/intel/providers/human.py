@@ -118,6 +118,7 @@ class Acled(Provider):
     reliability = "B"
     interval_minutes = 720
     covers_days = 30
+    delay_days = 7
     coverage = "Researcher-coded conflict and protest events, updated weekly. What an account may read depends on its access level."
     licence = "Account and acceptance of ACLED's terms required. Commercial use and redistribution need a licence."
     homepage = "https://acleddata.com/"

@@ -117,7 +117,8 @@ class IntelStore:
             for event in accepted:
                 payload = event.payload()
                 digest, stamp = payload_hash(payload), to_iso(now)
-                known, changed_at = to_iso(event.known_at(now)), to_iso(event.updated_at or now)
+                # A source may stamp a record a few minutes ahead, but what was read is known
+                known, changed_at = to_iso(min(event.known_at(now), now)), to_iso(min(event.updated_at or now, now))
                 start = to_iso(event.event_time)
                 until = max(start, to_iso(event.updated_at or now) if event.status == "ONGOING" else to_iso(event.ends_at or event.event_time))
                 row = conn.execute(
@@ -161,7 +162,7 @@ class IntelStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     [(e.key(event.event_id), event.event_id, e.source_name[:200], e.lineage[:200], e.reliability, e.stance,
-                      " ".join(e.title.split())[:300], e.url[:2000], to_iso(e.published_at or event.published_at or now), stamp)
+                      " ".join(e.title.split())[:300], e.url[:2000], to_iso(min(e.published_at or event.published_at or now, now)), stamp)
                      for e in event.evidence],
                 ).rowcount
                 if added > 0 and row is not None:

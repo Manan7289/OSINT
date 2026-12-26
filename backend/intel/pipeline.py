@@ -18,7 +18,7 @@ from backend.core.database import DatabaseManager, db
 from backend.core.security import CircuitBreaker
 from backend.core.spatiotemporal import compute_gps_interference_zones, position_age_minutes
 from backend.intel.claims import ClaimDesk, claim_desk
-from backend.intel.model import Evidence, IntelEvent, utcnow
+from backend.intel.model import Evidence, IntelEvent, parse_time, utcnow
 from backend.intel.news import NewsDesk, news_desk
 from backend.intel.personal import evaluate_watchlists
 from backend.intel.providers import Provider, ProviderError, build_providers
@@ -91,6 +91,8 @@ class IntelPipeline:
 
     def _collect(self, provider: Provider, started: datetime.datetime) -> Dict[str, Any]:
         covers = started - datetime.timedelta(days=provider.covers_days)
+        past = parse_time(self.store.provider_history().get(provider.id, {}).get("last_success"))
+        backlog = past is None or started - past > datetime.timedelta(days=2)
         if provider.kind == "EVENTS":
             events, records, malformed = provider.collect(started)
             result = self.store.ingest(events, started)
@@ -104,7 +106,7 @@ class IntelPipeline:
         self.store.record_run(provider.id, started, "OK", result, records, covers, tolerance=provider.tolerance)
         alerts: List[Dict[str, Any]] = []
         if provider.kind == "EVENTS":
-            alerts = evaluate_watchlists(self.db, self.store, [*result["created"], *result["updated"], *result["corroborated"]])
+            alerts = evaluate_watchlists(self.db, self.store, [*result["created"], *result["updated"], *result["corroborated"]], backlog)
         return {"records": records, "created": len(result["created"]), "updated": len(result["updated"]), "rejected": result["rejected"], "alerts": alerts}
 
     def _failed(self, provider: Provider, started: datetime.datetime, message: str) -> Dict[str, Any]:

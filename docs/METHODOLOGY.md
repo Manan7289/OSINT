@@ -53,7 +53,7 @@ Otherwise the events are shown as points and the inspector says why the area has
 The most active category fills the area and the second outlines it on the inside. Further ones appear as badges at the name.
 
 **No data is not calm.** Each source keeps a record of the stretches of time it was read without a gap. If no working source covers a category for the period, the interface says that nothing can be said. A trend is
-only given if the same sources covered both periods, and a change must exceed two standard deviations of the counts (`2√(a+b)`).
+only given if the same sources covered both periods and none of them lists events with a long delay (EONET, ACLED), and a change must exceed two standard deviations of the counts (`2√(a+b)`).
 
 ## News
 

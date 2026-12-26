@@ -412,8 +412,31 @@ def test_a_first_reading_does_not_flood_the_alerts(data):
     personal.save_watchlist(data.store.db, "All", {"categories": [], "regions": []})
     created = data.store.ingest([event("old", ago=100), event("new", place="Delhi", ago=3)], NOW)["created"]
     assert [a["event_id"] for a in personal.evaluate_watchlists(data.store.db, data.store, created)] == ["test:new"]
+    undated = [Evidence("a", "a", "B", "https://a.example/1")]
+    created = data.store.ingest([event("undated", place="Kolkata", ago=100, published_at=None, updated_at=None, evidence=undated)], utcnow())["created"]
+    assert personal.evaluate_watchlists(data.store.db, data.store, created, backlog=True) == []
+    assert len(personal.evaluate_watchlists(data.store.db, data.store, created)) == 1  # listed late by a source that is read regularly
 
 
 def test_an_undated_record_is_known_from_its_storage(data):
     data.store.ingest([event("late", ago=48, published_at=None, updated_at=None, evidence=[Evidence("a", "a", "B", "https://a.example/1")])], NOW)
     assert data.store.events(at=NOW - 10 * HOUR) == [] and len(data.store.events()) == 1
+
+
+def test_a_record_stamped_ahead_is_known_at_once(data):
+    ahead = NOW + HOUR / 4
+    data.store.ingest([event("slot", ago=5, published_at=ahead, evidence=[Evidence("a", "a", "B", "https://a.example/1", "", ahead)])], NOW)
+    found = data.store.events()
+    assert len(found) == 1 and found[0]["known_at"] == to_iso(NOW) and len(found[0]["evidence"]) == 1
+
+
+def test_a_backfill_is_no_rise_and_a_late_source_has_no_trend(data):
+    data.store.record_run("gdelt", NOW, "OK", {}, 40, NOW - 60 * DAY)
+    # Loaded today, undated: the same number of events in both weeks
+    undated = dict(published_at=None, updated_at=None, evidence=[Evidence("a", "a", "B", "https://a.example/1")])
+    data.store.ingest([event(str(i), ago=6 + 16 * i, provider="gdelt", **undated) for i in range(20)], NOW)
+    assert row(data.regions(None, 168), "IN", "UNREST")["trend"]["direction"] == "STABLE"
+    assert next(c for c in data.region("IN", None, 168)["categories"] if c["category"] == "UNREST")["trend"]["direction"] == "STABLE"
+    data.store.ingest([event("late", place="Delhi", provider="acled", ago=20)], NOW)
+    late = row(data.regions(None, 168), "IN", "UNREST")["trend"]
+    assert late["direction"] == "UNKNOWN" and "later" in late["reason"]

@@ -37,8 +37,11 @@ def matches(definition: Dict[str, Any], event: Dict[str, Any]) -> bool:
     return not keywords or any(k in text for k in keywords)
 
 
-def evaluate_watchlists(database: DatabaseManager, store: IntelStore, event_ids: Sequence[str]) -> List[Dict[str, Any]]:
-    """Notifies once per watchlist and underlying event, also when several providers report it."""
+def evaluate_watchlists(database: DatabaseManager, store: IntelStore, event_ids: Sequence[str], backlog: bool = False) -> List[Dict[str, Any]]:
+    """Notifies once per watchlist and underlying event, also when several providers report it.
+
+    `backlog` marks a first reading, or one after a long pause. Then only events of the last two days count.
+    """
     if not event_ids:
         return []
     watchlists = [w for w in list_watchlists(database) if w["enabled"]]
@@ -47,7 +50,8 @@ def evaluate_watchlists(database: DatabaseManager, store: IntelStore, event_ids:
     wanted = set(event_ids)
     # A first reading brings weeks of history. Only what became known lately is news.
     recent = to_iso(utcnow() - datetime.timedelta(hours=48))
-    events = [e for e in store.events(hours=24 * 7) if e["event_id"] in wanted and max(e["known_at"], e.get("updated_at") or "") >= recent]
+    events = [e for e in store.events(hours=24 * 7) if e["event_id"] in wanted and max(e["known_at"], e.get("updated_at") or "") >= recent
+              and (not backlog or e["event_time"] >= recent)]
     alerts = []
     with database.get_connection() as conn:
         for event in events:

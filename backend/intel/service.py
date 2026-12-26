@@ -27,6 +27,7 @@ from backend.intel.store import IntelStore, intel_store
 
 EVENT_CATEGORIES = [c for c in CATEGORIES if c != "MISINFORMATION"]
 MAX_HOURS = 24 * 90
+LATE = "Some of these reports come from a source that lists events days later, so the latest days are incomplete."
 
 CHOKEPOINTS: List[Tuple[str, str, float, float, float]] = [
     ("hormuz", "Strait of Hormuz", 26.57, 56.25, 250), ("bab_el_mandeb", "Bab el-Mandeb", 12.58, 43.33, 300), ("suez", "Suez Canal", 30.45, 32.35, 200),
@@ -233,7 +234,7 @@ class Dataset:
             for event in events:
                 for region_id in self._placed_in(event, country):
                     grouped[region_id].append(event)
-            before = self._previous_counts(moment, hours, country)
+            before, late = self._previous_counts(moment, hours, country), self._late(hours)
             since = to_iso(moment - datetime.timedelta(hours=hours))
             claims = {} if country else self.claims.assessments(at)
             rows = []
@@ -244,7 +245,8 @@ class Dataset:
                 summary = summarise(grouped.get(region_id, []), level, moment, half_lives)
                 for row in summary:
                     started = sum(e["category"] == row["category"] and e["event_time"] >= since for e in grouped[region_id])
-                    row["trend"] = trend(started, before.get((region_id, row["category"]), 0), self._comparable(row["category"], moment, hours))
+                    delayed = any(e["category"] == row["category"] and e["provider"] in late for e in grouped[region_id])
+                    row["trend"] = trend(started, before.get((region_id, row["category"]), 0), not delayed and self._comparable(row["category"], moment, hours), LATE if delayed else "")
                 if region_id in claims:
                     summary.append(misinformation_row(claims[region_id]))
                 rows.append({"id": region_id, "name": region.name, "categories": sorted(summary, key=lambda r: -(r["activity"] or 0))})
@@ -263,14 +265,18 @@ class Dataset:
         return list(dict.fromkeys([*([event["country"]] if event["country"] else []), *(event.get("countries") or [])]))
 
     def _previous_counts(self, moment: datetime.datetime, hours: float, country: Optional[str]) -> Dict[Tuple[str, str], int]:
-        """New events per region in the period before, as known at its end."""
+        """New events per region in the period before. Both periods are counted with what is known at `moment`."""
         end = moment - datetime.timedelta(hours=hours)
-        since = to_iso(end - datetime.timedelta(hours=hours))
+        since, until = to_iso(end - datetime.timedelta(hours=hours)), to_iso(end)
         counts: Counter = Counter()
-        for event in merge_reports(self.store.events(at=end, hours=hours)):
-            if event["event_time"] >= since:
+        for event in merge_reports(self.store.events(at=moment, hours=2 * hours)):
+            if since <= event["event_time"] < until:
                 counts.update((region_id, event["category"]) for region_id in self._placed_in(event, country))
         return counts
+
+    def _late(self, hours: float) -> set:
+        """Sources that list events so late that the end of a period of this length is always incomplete."""
+        return {p.id for p in self.pipeline.providers.values() if p.delay_days * 24 > 0.1 * hours}
 
     def _comparable(self, category: str, moment: datetime.datetime, hours: float) -> bool:
         """Two periods can only be compared if the same sources covered both."""
@@ -289,13 +295,14 @@ class Dataset:
         rows = summarise(events, level, moment, self.half_lives())
         coverage = self.coverage(moment, hours)
         end = compare_to or moment - datetime.timedelta(hours=hours)
-        earlier = merge_reports([e for e in self.store.events(at=end, hours=hours) if in_region(e, region_id)])
         since, earlier_since = (to_iso(t - datetime.timedelta(hours=hours)) for t in (moment, end))
-        before = Counter(e["category"] for e in earlier if e["event_time"] >= earlier_since)
+        gap, late = (moment - end).total_seconds() / 3600, self._late(hours)
+        known = merge_reports([e for e in self.store.events(at=moment, hours=gap + hours) if in_region(e, region_id)])
+        before = Counter(e["category"] for e in known if earlier_since <= e["event_time"] < to_iso(end))
         current = Counter(e["category"] for e in events if e["event_time"] >= since)
-        gap = (moment - end).total_seconds() / 3600
         for row in rows:
-            row["trend"] = trend(current[row["category"]], before[row["category"]], self._comparable(row["category"], moment, max(hours, (gap + hours) / 2)))
+            delayed = any(e["category"] == row["category"] and e["provider"] in late for e in events)
+            row["trend"] = trend(current[row["category"]], before[row["category"]], not delayed and self._comparable(row["category"], moment, max(hours, (gap + hours) / 2)), LATE if delayed else "")
         country = region.country
         # Circulation is recorded and measured per country. A state must not inherit its country's result.
         assessment = self.claims.assessments(at).get(country) if level == "country" else None

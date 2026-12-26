@@ -78,6 +78,7 @@ class Provider:
     interval_minutes = 15
     requests_per_minute = 10
     covers_days = 0.0  # how far back one fetch reaches
+    delay_days = 0.0  # how long it usually takes until an event is listed
     global_coverage = False  # True if silence means "nothing was detected" worldwide
     coverage = ""  # what it does and does not see
     licence = ""

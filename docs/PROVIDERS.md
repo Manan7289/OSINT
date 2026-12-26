@@ -2,20 +2,20 @@
 
 What each source covers, what it needs and how it was checked. The Sources panel shows the current state of each one.
 
-**How they were checked.** The adapters were built from the public documentation and are tested with recorded-style fixtures in
-`tests/test_intel_providers.py`. The environment they were built in had no access to these hosts, so **a reading from the live service is still
-outstanding** for each one unless the last column says otherwise. If a source changes its format, the panel shows an error rather than an
-empty result.
+**How they were checked.** The adapters were built from the public documentation and are tested with hand-written answers in
+`tests/test_intel_providers.py`. USGS, EONET and GDELT were also read live on 26 December 2026. The other hosts could not be reached from the
+environment they were built in, so **a reading from the live service is still outstanding** for them. If a source changes its format, the
+panel shows an error rather than an empty result.
 
 ## Events
 
 | Source | Categories | Coverage and limits | Access | Read every | Grade | Live reading |
 |---|---|---|---|---|---|---|
-| [USGS](https://earthquake.usgs.gov/earthquakes/feed/) | Geological | Magnitude 4.5 and above, worldwide | Free, US public domain | 10 min | A | not verified |
-| [NASA EONET v3](https://eonet.gsfc.nasa.gov/docs/v3) | Fires, storms, volcanoes | Curated, not complete, US fires over-represented | Free | 30 min | A | not verified |
+| [USGS](https://earthquake.usgs.gov/earthquakes/feed/) | Geological | Magnitude 4.5 and above, worldwide | Free, US public domain | 10 min | A | verified |
+| [NASA EONET v3](https://eonet.gsfc.nasa.gov/docs/v3) | Fires, storms, volcanoes | Curated, not complete, listed about 5 days late | Free | 30 min | A | verified |
 | [GDACS](https://www.gdacs.org/) | Disasters | Worldwide, automatic, first alerts are often revised | Free with attribution | 20 min | A | not verified |
 | [US National Weather Service](https://www.weather.gov/documentation/services-web-api) | Weather | United States only, severe and extreme alerts | Free, needs a User-Agent | 10 min | A | not verified |
-| [GDELT 2.0](https://www.gdeltproject.org/data.html) | Conflict, unrest, politics | Read by software from world news. Places and types are often wrong | Free with a citation and link | 15 min | C | not verified |
+| [GDELT 2.0](https://www.gdeltproject.org/data.html) | Conflict, unrest, politics | Read by software from world news. Places and types are often wrong | Free with a citation and link | 15 min | C | verified |
 | [IODA](https://ioda.inetintel.cc.gatech.edu/) | Internet | Country-wide drops only | Free for research with attribution | 15 min | A | not verified |
 | [WHO outbreak news](https://www.who.int/emergencies/disease-outbreak-news) | Health | Only outbreaks with a WHO notice | Free, non-commercial, with attribution | 6 h | A | not verified |
 | [ReliefWeb](https://apidoc.reliefweb.int/) | Humanitarian | Disasters with a page by OCHA's editors, per country | **Approved application name** | 60 min | A | not verified |
@@ -36,7 +36,8 @@ Neither says where a claim spread. Record that by hand, with evidence, at the cl
 ## Tracked assets
 
 OpenSky and ADSB.lol (aircraft), Digitraffic (ships in Finnish waters), CelesTrak (orbits), Caltrans (cameras) and the OFAC sanctions list were part of
-LocalOSINT before and are unchanged.
+LocalOSINT before and are unchanged. On the same day ADSB.lol, Digitraffic and Caltrans delivered live data. OpenSky and CelesTrak did not answer, and
+the sanctions list was blocked by the network.
 
 ## Keys
 
