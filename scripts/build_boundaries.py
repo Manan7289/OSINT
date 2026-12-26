@@ -28,7 +28,7 @@ MISSING_ISO3 = {
     "BQ": "BES", "BV": "BVT", "CX": "CXR", "FR": "FRA", "GF": "GUF", "GP": "GLP", "MQ": "MTQ", "NO": "NOR",
     "RE": "REU", "SJ": "SJM", "TW": "TWN", "XK": "XKX", "YT": "MYT",
 }
-EARTH_AREA_KM2 = 510_072_000
+EARTH_RADIUS_KM = 6371.0  # the source gives areas in steradians
 
 
 def simplify(points: list, tolerance: float) -> list:
@@ -127,7 +127,7 @@ def convert(path: Path, tolerance: float, min_area: float) -> list:
         xs = [q[0] for p in kept for q in p[0]]
         ys = [q[1] for p in kept for q in p[0]]
         regions.append({
-            "id": feature["code"], "name": feature["name"], "area": round(feature["area"] * EARTH_AREA_KM2),
+            "id": feature["code"], "name": feature["name"], "area": round(feature["area"] * EARTH_RADIUS_KM ** 2),
             "bbox": [round(v, 2) for v in (min(xs), min(ys), max(xs), max(ys))],
             "label": label_point(kept[0]), "polygons": [[encode(r) for r in p] for p in kept],
         })

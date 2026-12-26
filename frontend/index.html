@@ -1,573 +1,165 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LocalOSINT v3.0 — Global Intelligence Command Centre</title>
-  
-  <!-- CSS Dependencies -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>LocalOSINT v3.0</title>
+  <link rel="icon" href="data:,">
+  <link rel="preload" href="/assets/fonts/atkinson-next-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/assets/vendor/leaflet.css">
   <link rel="stylesheet" href="/assets/styles.css">
-
-  <!-- JS Core Dependencies -->
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-  <script src="https://unpkg.com/globe.gl@2.46.2/dist/globe.gl.min.js" integrity="sha384-1uolMBZ25k3zJcNwCLEv49+L+m2dZudqAzsoSAJfQTzDCSBxJzrMuZ2dkp/5JKiT" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/cytoscape@3.28.1/dist/cytoscape.min.js" integrity="sha384-J7Q85oZE4GJ/e7+n2aOQsLXfDwwfnA8S2nZAL5BpFsfpCF84zQD7LroZ/dMnLgex" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
+  <script src="/assets/vendor/leaflet.js" defer></script>
+  <script type="module" src="/assets/app.js"></script>
 </head>
 <body>
+  <a class="skip" href="#zone-4-hud">Skip the map</a>
 
-  <!-- TOP COMMAND BAR -->
-  <header class="command-bar">
-    <div class="brand-section">
-      <div class="brand-logo">
-        <span>⬢</span>
-        <span>Local<strong>OSINT</strong> <small>v3.0</small></span>
-      </div>
-
-      <!-- 2D / 3D Canvas Switcher -->
-      <div class="view-toggle-group">
-        <button id="btn-mode-2d" class="view-toggle-btn active">2D MAP</button>
-        <button id="btn-mode-3d" class="view-toggle-btn">3D GLOBE</button>
-      </div>
-
-      <!-- Region Fly-to Presets Bar -->
-      <div class="region-presets">
-        <button class="preset-btn" data-preset="GLOBAL">Global</button>
-        <button class="preset-btn" data-preset="HORMUZ">Hormuz</button>
-        <button class="preset-btn" data-preset="TAIWAN">Taiwan</button>
-        <button class="preset-btn" data-preset="REDSEA">Red Sea</button>
-        <button class="preset-btn" data-preset="BLACKSEA">Black Sea</button>
-        <button class="preset-btn" data-preset="NORAM">NorAm</button>
-        <button class="preset-btn" data-preset="INDIA">India</button>
-      </div>
+  <header class="topbar">
+    <h1 class="brand">LocalOSINT</h1>
+    <div class="search" role="search">
+      <span data-icon="search"></span>
+      <input id="global-search-input" type="search" role="combobox" aria-expanded="false" aria-controls="search-results-list" aria-autocomplete="list" autocomplete="off" spellcheck="false"
+             placeholder="Search places, events, ships, aircraft or commands" aria-label="Search places, events, assets and commands">
+      <kbd>Ctrl K</kbd>
+      <div id="search-pop" class="popover hidden"><ul id="search-results-list" role="listbox" aria-label="Results"></ul></div>
     </div>
-
-    <!-- Global Hybrid RRF Search Bar -->
-    <div class="search-section">
-      <div class="search-input-wrap">
-        <input type="text" id="global-search-input" placeholder="Hybrid RRF Search: Entity, Coordinates, MMSI, ICAO24, CVE...">
-        <span class="search-kbd">Ctrl+K</span>
-      </div>
+    <div class="segments periods" role="group" aria-label="Period">
+      <button type="button" data-hours="24">24 h</button><button type="button" data-hours="72">3 days</button><button type="button" data-hours="168">7 days</button><button type="button" data-hours="720">30 days</button><button type="button" data-hours="2160">90 days</button>
     </div>
-
-    <!-- Action & Status Badges -->
-    <div class="actions-section">
-      <!-- Auto-Sweep Status Pill -->
-      <div id="auto-sweep-pill" class="auto-sweep-badge" title="Crucix 15-Minute Background Sweeper (Click to toggle)">
-        ⏱️ Auto-Sweep: <strong id="auto-sweep-countdown">15:00</strong>
-      </div>
-
-      <!-- Tactical Audio Alerts Toggle -->
-      <button id="btn-toggle-audio" class="action-btn audio-toggle-btn" title="Toggle Tactical Audio Alerts">
-        🔊 Audio: ON
-      </button>
-
-      <!-- Crucix Tension Score Gauge -->
-      <div id="escalation-gauge" class="escalation-badge low" title="Global Escalation Score (Crucix Sweep-Delta)">
-        Tension: <strong>--</strong>/100
-      </div>
-
-      <!-- Visual Studio Button -->
-      <button id="btn-open-visual-studio" class="action-btn">
-        <span>📷</span> Visual Studio
-      </button>
-
-      <!-- SitRep Briefing Button -->
-      <button id="btn-open-briefing" class="action-btn">
-        SitRep Briefing
-      </button>
-
-      <!-- Case Selector -->
-      <select id="case-select" class="form-select" style="background:rgba(0,0,0,0.4); color:var(--text-main); border:1px solid var(--border-hud); border-radius:4px; padding:4px 8px; font-size:11px;">
-        <option value="default">Operation Sentinel</option>
-      </select>
-
-      <!-- Export Dropdown -->
-      <div style="position:relative;">
-        <button id="btn-export-dropdown" class="action-btn">Export ▾</button>
-        <div id="export-menu" class="hidden" style="position:absolute; right:0; top:32px; background:var(--bg-surface-elevated); border:1px solid var(--border-hud); border-radius:4px; min-width:160px; z-index:2000; box-shadow:var(--shadow-hud); padding:4px 0;">
-          <a href="#" data-export="json" style="display:block; padding:6px 12px; color:var(--text-main); text-decoration:none; font-size:11px;">Full Case (JSON)</a>
-          <a href="#" data-export="csv" style="display:block; padding:6px 12px; color:var(--text-main); text-decoration:none; font-size:11px;">Entities (CSV)</a>
-          <a href="#" data-export="stix" style="display:block; padding:6px 12px; color:var(--text-main); text-decoration:none; font-size:11px;">STIX 2.1 Bundle</a>
-          <a href="#" data-export="ftm" style="display:block; padding:6px 12px; color:var(--text-main); text-decoration:none; font-size:11px;">FollowTheMoney (JSONL)</a>
-          <a href="#" data-export="prov" style="display:block; padding:6px 12px; color:var(--text-main); text-decoration:none; font-size:11px;">W3C PROV-JSON</a>
-        </div>
+    <select id="hours-select" aria-label="Period"><option value="24">24 h</option><option value="72">3 days</option><option value="168">7 days</option><option value="720">30 days</option><option value="2160">90 days</option></select>
+    <button type="button" id="status" class="status" title="Open sources"></button>
+    <div class="spacer"></div>
+    <select id="case-select" aria-label="Open case"></select>
+    <div class="segments" role="group" aria-label="View">
+      <button type="button" id="btn-mode-2d">Map</button><button type="button" id="btn-mode-3d">Globe</button>
+    </div>
+    <button type="button" id="btn-search" class="icon-button" aria-label="Search" data-icon="search"></button>
+    <button type="button" id="btn-bell" class="icon-button" aria-label="Alerts" data-icon="watch"><span id="unread" class="hidden"></span></button>
+    <div class="menu-wrap">
+      <button type="button" id="btn-menu" class="icon-button" aria-label="Menu" aria-expanded="false" aria-controls="menu" data-icon="menu"></button>
+      <div id="menu" class="popover hidden">
+        <button type="button" data-command="overview">World overview<kbd>O</kbd></button>
+        <button type="button" data-command="briefing">Briefing<kbd>B</kbd></button>
+        <button type="button" data-command="exportData">Export<kbd>E</kbd></button>
+        <button type="button" data-command="reportEvent">Record an event</button>
+        <button type="button" id="btn-open-visual-studio" data-command="images">Image analysis</button>
+        <hr>
+        <button type="button" data-command="fullscreen">Full screen<kbd>F</kbd></button>
+        <button type="button" data-command="focusMode">Map only<kbd>H</kbd></button>
+        <button type="button" data-command="theme">Dark or light<kbd>T</kbd></button>
+        <hr>
+        <button type="button" data-command="sample" id="menu-sample">Show sample data</button>
+        <button type="button" data-command="settings">Settings</button>
+        <button type="button" data-command="help">Keyboard shortcuts<kbd>?</kbd></button>
       </div>
     </div>
   </header>
 
-  <!-- ZONE 1: EARTH VIEWPORT CANVAS -->
-  <main id="map-viewport">
-    <div id="map-2d"></div>
-    <div id="globe-3d" class="hidden"></div>
-  </main>
+  <div class="banners">
+    <div id="sample-banner" class="banner sample hidden" role="status"><strong>Sample data.</strong> <span>Every event, article and claim shown here is invented. Nothing is mixed with live records.</span> <button type="button" id="leave-sample">Return to live data</button></div>
+    <div id="error-banner" class="banner hidden" role="alert"><span id="error-text"></span> <button type="button" id="btn-retry">Try again</button></div>
+  </div>
 
-  <!-- ZONE 2: LEFT HUD (LAYER & SWEEP MANAGER) -->
-  <aside id="zone-2-hud" class="hud-panel">
-    <div class="panel-header">
-      <span>Intelligence Layers & Sweeps</span>
-      <button class="panel-collapse-btn" id="btn-collapse-zone-2">◀</button>
-    </div>
+  <div class="workspace">
+    <nav class="rail" aria-label="Panels">
+      <button type="button" data-panel="layers" data-icon="layers"><span>Layers</span></button>
+      <button type="button" data-panel="events" data-icon="events"><span>Events</span></button>
+      <button type="button" data-panel="news" data-icon="news"><span>News</span></button>
+      <button type="button" data-panel="claims" data-icon="claims"><span>Fact-checks</span></button>
+      <button type="button" data-panel="watch" data-icon="watch"><span>Watch</span></button>
+      <button type="button" data-panel="sweeps" data-icon="sweeps"><span>Sweeps</span></button>
+      <button type="button" data-panel="sources" data-icon="sources"><span>Sources</span></button>
+      <button type="button" data-panel="saved" data-icon="saved"><span>Saved</span></button>
+    </nav>
 
-    <!-- Quick-Filter Bar -->
-    <div class="quick-filter-bar">
-      <button class="filter-pill active" data-filter="ALL">ALL</button>
-      <button class="filter-pill" data-filter="MILITARY">MILITARY</button>
-      <button class="filter-pill" data-filter="SANCTIONED">SANCTIONED</button>
-      <button class="filter-pill" data-filter="AIR">AIR</button>
-      <button class="filter-pill" data-filter="SEA">SEA</button>
-    </div>
+    <aside id="zone-2-hud" class="side left" aria-label="Panel">
+      <button type="button" id="close-left" class="icon-button close-side" aria-label="Hide panel" data-icon="close"></button>
+      <section id="panel-layers" class="panel hidden"><h2>Layers</h2><div id="panel-layers-body"></div></section>
+      <section id="panel-events" class="panel hidden"><h2>Events</h2>
+        <div class="tools"><input type="search" data-bind="filters.text" placeholder="Filter by word, also on the map" aria-label="Filter events by word"><select id="event-order" aria-label="Order"><option value="time">Newest first</option><option value="severity">Most serious first</option><option value="confidence">Best supported first</option></select></div>
+        <p id="event-count" class="quiet" role="status"></p><ul id="event-list" class="rows"></ul></section>
+      <section id="panel-news" class="panel hidden"><h2>News</h2>
+        <div class="tools"><input type="search" id="news-search" placeholder="Search headlines and summaries" aria-label="Search news"><select id="news-kind" aria-label="Kind"><option value="NEWS">News</option><option value="FACT_CHECK">Fact-check articles</option></select></div>
+        <label class="check"><input type="checkbox" id="news-local"><span id="news-local-name">Only the selected area</span></label><p class="quiet">Copies of one agency text are counted as one original source.</p><ul id="news-list" class="plain stories"></ul></section>
+      <section id="panel-claims" class="panel hidden"><h2>Fact-checks</h2>
+        <div class="tools"><input type="search" id="claim-search" placeholder="Search claims" aria-label="Search claims"><select id="claim-verdict" aria-label="Verdict"></select></div>
+        <p class="quiet">Verdicts come from the named fact-checkers. Nothing is judged automatically here.</p><ul id="claim-list" class="plain claims"></ul></section>
+      <section id="panel-watch" class="panel hidden"><h2>Watch</h2>
+        <h3>Alerts <button type="button" class="link" id="mark-read">Mark all as read</button></h3><ul id="alert-list" class="rows"></ul>
+        <h3>Watchlists <button type="button" class="link" id="new-watchlist">New watchlist</button></h3><ul id="watchlist-list" class="plain"></ul>
+        <h3>Watch zones <button type="button" class="link" id="btn-draw-geofence">Draw a zone</button></h3><ul id="zone-list" class="plain"></ul></section>
+      <section id="panel-sweeps" class="panel hidden"><h2>Sweeps</h2>
+        <p class="quiet">A sweep reads the aircraft, ship, satellite and camera feeds and notes what changed.</p>
+        <button type="button" id="escalation-gauge" class="score" aria-describedby="score-help"></button><p id="score-help" class="quiet hidden">Adds up the changes of the last sweep by severity. It measures how much changed in the tracked assets, not how dangerous the world is.</p>
+        <p id="sweep-stats-summary"></p><div class="button-row"><button type="button" id="btn-run-sweep" class="primary">Run a sweep now</button></div>
+        <label class="check"><input type="checkbox" id="auto-sweep"><span>Sweep every 15 minutes</span></label><p id="next-sweep" class="quiet"></p><ul id="sweep-deltas-list" class="rows"></ul></section>
+      <section id="panel-sources" class="panel hidden"><h2>Sources</h2><div id="source-list"></div></section>
+      <section id="panel-saved" class="panel hidden"><h2>Saved</h2><div class="button-row"><button type="button" data-save="BOOKMARK">Bookmark view</button><button type="button" data-save="SEARCH">Save filters</button><button type="button" data-save="LAYOUT">Save layout</button></div><div id="saved-list"></div></section>
+      <div id="resize-left" class="resizer" role="separator" aria-orientation="vertical" aria-label="Width of the left panel" tabindex="0"></div>
+    </aside>
 
-    <div class="panel-tabs">
-      <button class="panel-tab-btn active" data-tab="tab-layers">LAYERS</button>
-      <button class="panel-tab-btn" data-tab="tab-crucix">CRUCIX SWEEPS</button>
-      <button class="panel-tab-btn" data-tab="tab-geofences">GEOFENCES</button>
-    </div>
+    <main id="map-viewport" class="loading" aria-label="Map. The Events panel lists the same events as text.">
+      <div id="map-2d"></div>
+      <div id="globe-3d" class="hidden"></div>
+      <div id="hover-card" class="card hidden"></div>
+      <div id="draw-bar" class="card hidden"><span id="draw-text" role="status"></span><button type="button" id="draw-undo">Undo</button><button type="button" id="draw-cancel">Cancel</button><button type="button" id="draw-done" class="primary">Finish</button></div>
+      <details id="legend" class="card"><summary>Legend</summary><div id="legend-body"></div></details>
+      <button type="button" id="filter-note" class="hidden">Filters are on. Reset</button>
+      <div class="map-buttons"><button type="button" id="btn-zoom-in" class="icon-button" aria-label="Zoom in" data-icon="plus"></button><button type="button" id="btn-zoom-out" class="icon-button" aria-label="Zoom out" data-icon="minus"></button><button type="button" id="btn-world" class="icon-button" aria-label="Show the whole world" data-icon="home"></button></div>
+      <button type="button" id="btn-leave-focus" class="hidden">Show panels</button>
+      <span id="cursor-position" aria-hidden="true"></span>
+    </main>
 
-    <!-- TAB 1: KINETIC & GEOSPATIAL LAYERS -->
-    <div id="tab-layers" class="tab-content tab-content-panel">
-      <div class="layer-list">
-        <!-- Commercial Aviation -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-aircraft" checked>
-            <span class="layer-dot" style="background:#38BDF8;"></span>
-            <span>Commercial Aviation</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-aircraft" class="font-mono">0</span>
-            <span class="badge-telemetry bootstrap">--</span>
-          </div>
-        </div>
+    <aside id="zone-4-hud" class="side right" aria-label="Inspector" tabindex="-1">
+      <div id="resize-right" class="resizer" role="separator" aria-orientation="vertical" aria-label="Width of the inspector" tabindex="0"></div>
+      <header class="inspector-head">
+        <div class="inspector-nav"><button type="button" id="inspector-back" class="icon-button hidden" aria-label="Back" data-icon="back"></button><button type="button" id="inspector-home" class="link hidden">World overview</button><button type="button" id="close-right" class="icon-button close-side" aria-label="Hide inspector" data-icon="close"></button></div>
+        <h2 id="inspector-title">World overview</h2><p id="inspector-subtitle" class="quiet"></p><div id="inspector-actions" class="button-row"></div>
+      </header>
+      <div id="inspector-scroll"><div id="inspector-body" aria-live="polite"></div>
+        <section id="graph-section" class="hidden"><h3>Links in this case</h3><p id="graph-note" class="quiet"></p><div id="cy-container"></div></section></div>
+    </aside>
+  </div>
 
-        <!-- Military Aviation -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-military" checked>
-            <span class="layer-dot" style="background:#F59E0B;"></span>
-            <span>Military Aircraft</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-military" class="font-mono">0</span>
-            <span class="badge-telemetry bootstrap">--</span>
-          </div>
-        </div>
-
-        <!-- Maritime AIS -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-vessels" checked>
-            <span class="layer-dot" style="background:#10B981;"></span>
-            <span>Maritime AIS Vessels</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-vessels" class="font-mono">0</span>
-            <span class="badge-telemetry bootstrap">--</span>
-          </div>
-        </div>
-
-        <!-- OFAC SDN Sanctions -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-sanctions" checked disabled>
-            <span class="layer-dot" style="background:#EF4444;"></span>
-            <span>OFAC Sanctioned Assets</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-sanctions" class="font-mono">0</span>
-            <span class="badge-telemetry sanction">FLAGGED</span>
-          </div>
-        </div>
-
-        <!-- Orbital Satellites (SGP4) -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-satellites" checked>
-            <span class="layer-dot" style="background:#A855F7;"></span>
-            <span>Satellites (SGP4)</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-satellites" class="font-mono">0</span>
-            <span class="badge-telemetry sgp4">SGP4</span>
-          </div>
-        </div>
-
-        <!-- Earthquakes & Hazards -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-quakes" checked>
-            <span class="layer-dot" style="background:#F97316;"></span>
-            <span>Quakes & Weather</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-quakes" class="font-mono">0</span>
-            <span class="badge-telemetry bootstrap">--</span>
-          </div>
-        </div>
-
-        <!-- GPS Jamming & Interference -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-jamming" checked>
-            <span class="layer-dot" style="background:#EF4444;"></span>
-            <span>GPS Interference Zones</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-jamming" class="font-mono">0</span>
-            <span class="badge-telemetry bootstrap">DERIVED</span>
-          </div>
-        </div>
-
-        <!-- Public Traffic & Port Cameras -->
-        <div class="layer-item">
-          <label class="layer-label">
-            <input type="checkbox" id="layer-toggle-cameras" checked>
-            <span class="layer-dot" style="background:#22D3EE;"></span>
-            <span>Public Cameras</span>
-          </label>
-          <div class="layer-stats">
-            <span id="count-cameras" class="font-mono">0</span>
-            <span class="badge-telemetry bootstrap">--</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Altitude & Speed Range Sliders -->
-      <div style="margin-top:16px; border-top:1px solid var(--border-hud-subtle); padding-top:12px;">
-        <div class="filter-slider-group">
-          <div class="filter-slider-title">
-            <span>MAX ALTITUDE:</span>
-            <span id="altitude-filter-val" class="font-mono">ANY</span>
-          </div>
-          <input type="range" id="slider-altitude-filter" min="0" max="60000" step="1000" value="60000">
-        </div>
-        <div class="filter-slider-group">
-          <div class="filter-slider-title">
-            <span>MIN SPEED:</span>
-            <span id="speed-filter-val" class="font-mono">0 KTS</span>
-          </div>
-          <input type="range" id="slider-speed-filter" min="0" max="1000" step="25" value="0">
-        </div>
-      </div>
-    </div>
-
-    <!-- TAB 2: CRUCIX SWEEP-DELTA STREAM -->
-    <div id="tab-crucix" class="tab-content tab-content-panel hidden">
-      <div class="sweep-header-box">
-        <div>
-          <strong style="color:var(--accent-cyan); font-size:11px;">CRUCIX PARALLEL SWEEPS</strong>
-          <div id="sweep-stats-summary" style="margin-top:4px;">Loading sweep status...</div>
-        </div>
-        <button id="btn-run-sweep" class="action-btn primary" style="font-size:10px; padding:4px 8px;">
-          ⚡ Run Sweep Now
-        </button>
-      </div>
-
-      <div class="sweep-stream" id="sweep-deltas-list">
-        <div style="color:var(--text-dim); text-align:center; padding:15px;">Initializing Crucix engine...</div>
-      </div>
-    </div>
-
-    <!-- TAB 3: ACTIVE GEOFENCE WATCH ZONES -->
-    <div id="tab-geofences" class="tab-content tab-content-panel hidden">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong style="color:var(--accent-cyan); font-size:11px;">ACTIVE WATCH ZONES</strong>
-        <button id="btn-refresh-geofences" class="action-btn" style="font-size:10px; padding:2px 6px;">↻ Refresh</button>
-      </div>
-      <div id="geofences-list-container" class="geofences-list">
-        <div style="color:var(--text-dim); text-align:center; padding:15px; font-size:11px;">Loading geofences...</div>
-      </div>
-    </div>
-  </aside>
-
-  <!-- ZONE 4: RIGHT HUD (ENTITY, GRAPH & PROVENANCE INSPECTOR) -->
-  <aside id="zone-4-hud" class="hud-panel">
-    <div class="panel-header">
-      <span>Entity & Graph Inspector</span>
-      <button class="panel-collapse-btn" id="btn-collapse-zone-4">▶</button>
-    </div>
-
-    <div class="inspector-content">
-      <!-- Entity Main Card -->
-      <div class="selected-entity-card">
-        <div class="entity-title-row">
-          <div class="entity-main-title" id="inspector-entity-title">Select an Asset on Map</div>
-        </div>
-        <div class="entity-badges-row" id="inspector-badges-row">
-          <span class="badge-telemetry bootstrap">STANDBY</span>
-        </div>
-        <div class="entity-props-grid" id="inspector-props-grid">
-          <div class="prop-cell"><span class="prop-label">STATUS</span><span class="prop-value">Awaiting Selection</span></div>
-          <div class="prop-cell"><span class="prop-label">NETWORK</span><span class="prop-value">ADSB / AIS</span></div>
-          <div class="prop-cell"><span class="prop-label">ALTITUDE</span><span class="prop-value">--</span></div>
-          <div class="prop-cell"><span class="prop-label">SPEED</span><span class="prop-value">--</span></div>
-          <div class="prop-cell"><span class="prop-label">HEADING</span><span class="prop-value">--</span></div>
-          <div class="prop-cell"><span class="prop-label">COORDINATES</span><span class="prop-value">--</span></div>
-        </div>
-      </div>
-
-      <!-- Sanctions Alert Box (Hidden unless sanctioned) -->
-      <div id="inspector-sanction-box" class="hidden"></div>
-
-      <!-- Camera Snapshot Action Box (Hidden unless camera) -->
-      <div id="inspector-camera-actions" class="hidden" style="background:var(--bg-card); padding:10px; border-radius:4px; border:1px solid var(--accent-teal);">
-        <strong style="color:var(--accent-teal);">Public Camera Live Pin</strong>
-        <p style="font-size:11px; color:var(--text-muted); margin:4px 0 8px 0;">Capture live snapshot to analyze in Visual Studio.</p>
-        <button id="btn-camera-snapshot" class="action-btn primary" style="width:100%; justify-content:center;">
-          📷 Analyze Frame in Visual Studio
-        </button>
-      </div>
-
-      <!-- Spatial Proximity Section (Argos Atlas) -->
-      <div class="proximity-section" id="inspector-proximity-section">
-        <div class="proximity-title">
-          <span>SPATIAL PROXIMITY CORRELATION (&lt; 50 KM)</span>
-          <span id="proximity-count-badge" class="badge-telemetry live font-mono">0</span>
-        </div>
-        <div id="inspector-proximity-list" class="proximity-list">
-          <div style="color:var(--text-dim); font-size:11px; padding:6px 0;">Select an asset to view proximate traffic and sensors.</div>
-        </div>
-      </div>
-
-      <!-- Subjective Logic Opinion HUD -->
-      <div class="sl-opinion-box">
-        <div class="sl-title">
-          <span>SUBJECTIVE LOGIC OPINION</span>
-          <span style="font-size:10px; color:var(--accent-emerald);">Admiralty: A1</span>
-        </div>
-        <div class="sl-bars-wrap">
-          <div class="sl-bar-row">
-            <span class="sl-bar-label">Belief (b):</span>
-            <div class="sl-bar-track"><div id="sl-fill-belief" class="sl-bar-fill belief" style="width:85%;"></div></div>
-            <span id="sl-val-belief" style="width:30px; text-align:right;">0.85</span>
-          </div>
-          <div class="sl-bar-row">
-            <span class="sl-bar-label">Disbelief (d):</span>
-            <div class="sl-bar-track"><div id="sl-fill-disbelief" class="sl-bar-fill disbelief" style="width:5%;"></div></div>
-            <span id="sl-val-disbelief" style="width:30px; text-align:right;">0.05</span>
-          </div>
-          <div class="sl-bar-row">
-            <span class="sl-bar-label">Uncertainty (u):</span>
-            <div class="sl-bar-track"><div id="sl-fill-uncertainty" class="sl-bar-fill uncertainty" style="width:10%;"></div></div>
-            <span id="sl-val-uncertainty" style="width:30px; text-align:right;">0.10</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Cytoscape Ego-Graph -->
-      <div class="graph-preview-box">
-        <div id="cy-container"></div>
-      </div>
-
-      <!-- Fellegi-Sunter Candidate Matches & Resolution -->
-      <div style="display:flex; justify-content:space-between; align-items:center;">
-        <span style="font-size:11px; color:var(--text-muted);">Fellegi-Sunter Link State:</span>
-        <button id="btn-unmerge-resolution" class="action-btn" style="font-size:10px; padding:3px 8px;">
-          ⚖ Unmerge Candidate
-        </button>
-      </div>
-    </div>
-  </aside>
-
-  <!-- ZONE 5: 4D TIME SCRUBBER & STATUS DOCK -->
-  <footer id="zone-5-dock">
-    <!-- Playback controls -->
-    <div class="scrubber-controls">
-      <button id="btn-timeline-play" class="action-btn" style="width:32px; height:32px; justify-content:center; padding:0;">
-        ▶
-      </button>
-      <select id="select-playback-speed" class="playback-speed-select">
-        <option value="1">1x</option>
-        <option value="10">10x</option>
-        <option value="60">60x</option>
-      </select>
-      <button id="btn-timeline-live" class="action-btn primary" style="font-size:10px; padding:4px 8px;">
-        ● LIVE
-      </button>
-    </div>
-
-    <!-- Range slider & time readout -->
-    <div class="timeline-track-wrap">
-      <div class="timeline-info-row">
-        <span>4D SPATIOTEMPORAL SCRUBBER</span>
-        <span id="timeline-time-display" style="color:var(--accent-cyan); font-weight:700;">2026-11-09 00:00:00 UTC</span>
-        <span id="timeline-status-badge" class="badge-telemetry live">LATEST DATA</span>
-      </div>
-      <input type="range" id="scrubber-slider" class="scrubber-slider" min="-1440" max="0" value="0">
-    </div>
-
-    <!-- Interactive Geofence Drawer & Coordinates -->
-    <div style="display:flex; align-items:center; gap:10px;">
-      <div style="font-size:10px; font-family:var(--font-mono); color:var(--text-muted); text-align:right;">
-        <div id="footer-coords">20.0000°N, 0.0000°E | ZOOM 3.0</div>
-        <div id="footer-cursor-coords">CURSOR: --, --</div>
-      </div>
-      <button id="btn-draw-geofence" class="action-btn" style="border-color:var(--accent-cyan);">
-        ⬟ Draw Geofence
-      </button>
-    </div>
+  <footer id="zone-5-dock" aria-label="Timeline">
+    <div class="playback"><button type="button" id="btn-timeline-play" class="icon-button" aria-label="Play the period" data-icon="play"></button><select id="select-playback-speed" aria-label="Playback speed"></select>
+      <div class="moment"><strong id="timeline-time-display">Now</strong><span id="timeline-status-badge"></span></div><button type="button" id="btn-timeline-live">Return to now</button></div>
+    <ul id="lane-names" aria-hidden="true"></ul>
+    <div id="strip-wrap"><canvas id="strip" aria-hidden="true"></canvas><input type="range" id="scrubber-slider" min="-10080" max="0" value="0" aria-label="Moment shown on the map"><div id="strip-tip" class="card hidden"></div></div>
+    <div class="dock-buttons"><button type="button" id="btn-dock" class="icon-button" aria-label="Show or hide the lanes" data-icon="down"></button><button type="button" id="btn-inspector" class="icon-button" aria-label="Show or hide the inspector" data-icon="right"></button></div>
   </footer>
 
-  <!-- MODAL 1: PRIVACY-PRESERVING VISUAL INTELLIGENCE STUDIO -->
-  <div id="modal-visual-studio" class="modal-overlay hidden">
-    <div class="modal-window">
-      <div class="modal-header">
-        <span>📷 Privacy-Preserving Visual Intelligence Studio (M11)</span>
-        <button class="modal-close" id="btn-close-visual-studio">✕</button>
-      </div>
-      <div class="modal-body">
-        <!-- Bystander blur default notice -->
-        <div class="consent-warning-banner" style="background:rgba(56,189,248,0.1); border-color:var(--accent-cyan); color:#BAE6FD;">
-          🛡️ <strong>Ethical Architecture:</strong> Mandatory default bystander face redaction enabled. Local CPU-executable OpenCV YuNet detection. Unconsented biometric surveillance is strictly prohibited.
+  <dialog id="modal-form"></dialog>
+  <dialog id="modal-export"><header><h2>Export</h2><button type="button" class="icon-button" data-close aria-label="Close" data-icon="close"></button></header><div class="dialog-body" id="export-body"></div></dialog>
+  <dialog id="modal-settings" class="wide"><header><h2>Settings</h2><button type="button" class="icon-button" data-close aria-label="Close" data-icon="close"></button></header><div class="dialog-body" id="settings-body"></div></dialog>
+  <dialog id="modal-help"><header><h2>Keyboard shortcuts</h2><button type="button" class="icon-button" data-close aria-label="Close" data-icon="close"></button></header><div class="dialog-body"><dl id="shortcut-list"></dl></div></dialog>
+  <dialog id="modal-briefing" class="wide"><header><h2>Briefing</h2><select id="briefing-hours" aria-label="Period of the briefing"><option value="24">Last 24 hours</option><option value="72">Last 3 days</option><option value="168">Last 7 days</option></select><a id="briefing-pdf" class="button" download>PDF</a><button type="button" class="icon-button" data-close aria-label="Close" data-icon="close"></button></header>
+    <div class="dialog-body"><div id="briefing-content"></div><details id="sweep-briefing" class="section"><summary>Last sweep of tracked assets</summary><div id="briefing-markdown-content"></div></details></div></dialog>
+
+  <dialog id="modal-visual-studio" class="wide"><header><h2>Image analysis</h2><button type="button" class="icon-button" data-close aria-label="Close" data-icon="close"></button></header>
+    <div class="dialog-body">
+      <p>Pictures are analysed on this computer and never sent anywhere. Faces of bystanders are blurred unless you switch that off.</p>
+      <button type="button" id="visual-dropzone" class="dropzone"><strong>Drop a picture here, or click to choose one</strong><span class="quiet">JPEG, PNG or WebP. Reads camera details, position tags and content credentials.</span></button>
+      <input type="file" id="visual-file-input" accept="image/*" hidden>
+      <div class="button-row"><button type="button" id="btn-webcam-capture">Take a webcam picture</button></div>
+      <p id="visual-analysis-status" role="status"></p>
+      <div id="visual-preview-container" class="hidden">
+        <label class="check"><input type="checkbox" id="toggle-bystander-blur" checked><span>Blur bystanders</span></label>
+        <p><span id="badge-quality-grade" class="badge">Not rated</span> <span class="quiet">Sharpness <span id="metric-sharpness">0.0</span>, <span id="metric-faces-count">0 faces</span></span></p>
+        <div class="visual-grid"><img id="visual-processed-img" alt="The analysed picture"><table class="table"><tbody id="forensics-table-body"></tbody></table></div>
+        <h3>Compare with the reference gallery</h3><p class="quiet">Needs documented consent, and a picture that is sharp enough.</p>
+        <div class="visual-grid">
+          <div><label class="field" for="verify-consent-reason">Case or purpose</label><input type="text" id="verify-consent-reason"><label class="check"><input type="checkbox" id="verify-consent-checkbox"><span>Documented legal consent exists for this comparison.</span></label><button type="button" id="btn-verify-probe" class="primary">Compare</button><div id="verify-result-output"></div></div>
+          <div><label class="field" for="enroll-subject-name">Name of the person</label><input type="text" id="enroll-subject-name"><label class="field" for="enroll-consent-purpose">Legal basis</label><input type="text" id="enroll-consent-purpose"><label class="check"><input type="checkbox" id="enroll-consent-checkbox"><span>The person agreed to storage for 90 days.</span></label><button type="button" id="btn-enroll-gallery">Add to the gallery</button></div>
         </div>
-
-        <!-- Image Upload Dropzone -->
-        <div id="visual-dropzone" class="dropzone-box">
-          <input type="file" id="visual-file-input" accept="image/*" style="display:none;">
-          <div style="font-size:24px; margin-bottom:8px;">📁</div>
-          <strong>Drop an intelligence photograph here, or click to browse</strong>
-          <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">Supports JPEG, PNG, WebP with EXIF and GPS extraction and C2PA marker detection</div>
-        </div>
-
-        <!-- Webcam Snapshot Button -->
-        <div style="display:flex; justify-content:center; margin-bottom:12px;">
-          <button id="btn-webcam-capture" class="action-btn" style="border-color:var(--accent-teal);">
-            📷 Live Webcam Frame Capture
-          </button>
-        </div>
-
-        <div id="visual-analysis-status" style="font-size:11px; color:var(--accent-cyan); margin-bottom:8px;"></div>
-
-        <!-- Analysis Results Container -->
-        <div id="visual-preview-container" class="hidden">
-          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
-            <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-              <input type="checkbox" id="toggle-bystander-blur" checked>
-              <strong>Blur Bystanders (Default: ON)</strong>
-            </label>
-            <div>
-              <span id="badge-quality-grade" class="badge-telemetry live">MODERATE</span>
-              <span style="font-size:11px; margin-left:8px; color:var(--text-muted);">Laplacian: <strong id="metric-sharpness">0.0</strong> | Faces: <strong id="metric-faces-count">0</strong></span>
-            </div>
-          </div>
-
-          <div class="visual-preview-grid">
-            <!-- Redacted Image Preview -->
-            <div class="visual-img-container">
-              <img id="visual-processed-img" alt="Redacted Intelligence Preview" src="">
-            </div>
-
-            <!-- Forensics & EXIF metadata -->
-            <div>
-              <table class="forensics-table">
-                <tbody id="forensics-table-body"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Consent-Gated Biometric Verification Accordion -->
-          <div style="background:rgba(0,0,0,0.4); border:1px solid var(--border-hud); border-radius:4px; padding:12px; margin-top:12px;">
-            <strong style="color:var(--accent-cyan);">Consent-Gated Biometric Verification & Enrollment</strong>
-            <p style="font-size:11px; color:var(--text-muted); margin:4px 0 10px 0;">1:N SFace cosine matching strictly requires documented legal consent and Laplacian quality gate passage (minimum 40).</p>
-
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:16px;">
-              <!-- Verification Form -->
-              <div style="border-right:1px solid var(--border-hud-subtle); padding-right:12px;">
-                <div style="font-weight:700; font-size:11px; margin-bottom:6px;">1:N Gallery Verification</div>
-                <input type="text" id="verify-consent-reason" placeholder="Documented Case ID / Investigation Purpose" class="form-input" style="width:100%; margin-bottom:6px; background:#000; border:1px solid var(--border-hud); color:#fff; padding:6px; font-size:11px;">
-                <label style="display:flex; align-items:flex-start; gap:6px; font-size:10px; color:#FCA5A5; margin-bottom:8px;">
-                  <input type="checkbox" id="verify-consent-checkbox">
-                  <span>I attest documented legal consent/authorization exists for this biometric inquiry.</span>
-                </label>
-                <button id="btn-verify-probe" class="action-btn primary" style="width:100%; justify-content:center;">
-                  ⚖ Verify Against Consented Gallery
-                </button>
-                <div id="verify-result-output" style="margin-top:8px; font-size:11px;"></div>
-              </div>
-
-              <!-- Enrollment Form -->
-              <div>
-                <div style="font-weight:700; font-size:11px; margin-bottom:6px;">Enroll Reference Subject</div>
-                <input type="text" id="enroll-subject-name" placeholder="Authorized Subject Name" class="form-input" style="width:100%; margin-bottom:6px; background:#000; border:1px solid var(--border-hud); color:#fff; padding:6px; font-size:11px;">
-                <input type="text" id="enroll-consent-purpose" placeholder="Legal Basis / Authorized Investigation" class="form-input" style="width:100%; margin-bottom:6px; background:#000; border:1px solid var(--border-hud); color:#fff; padding:6px; font-size:11px;">
-                <label style="display:flex; align-items:flex-start; gap:6px; font-size:10px; color:#FCA5A5; margin-bottom:8px;">
-                  <input type="checkbox" id="enroll-consent-checkbox">
-                  <span>I attest consent has been obtained from the subject for 90-day storage.</span>
-                </label>
-                <button id="btn-enroll-gallery" class="action-btn" style="width:100%; justify-content:center;">
-                  + Enroll in Consented Gallery
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Enrolled Consented Gallery Subjects Drawer -->
-          <div style="background:rgba(0,0,0,0.4); border:1px solid var(--border-hud); border-radius:4px; padding:12px; margin-top:12px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-              <strong style="color:var(--accent-cyan);">Consented Reference Subjects Gallery (Audited)</strong>
-              <button id="btn-refresh-gallery" class="action-btn" style="font-size:10px; padding:2px 6px;">↻ Refresh Gallery</button>
-            </div>
-            <div id="gallery-subjects-container" class="gallery-subjects-grid">
-              <div style="color:var(--text-dim); font-size:11px;">Loading enrolled gallery subjects...</div>
-            </div>
-          </div>
-        </div>
+        <h3>Reference gallery <button type="button" class="link" id="btn-refresh-gallery">Reload</button></h3><div id="gallery-subjects-container" class="gallery"></div>
       </div>
-    </div>
-  </div>
+    </div></dialog>
 
-  <!-- MODAL 2: SITREP BRIEFING DRAWER -->
-  <div id="modal-briefing" class="modal-overlay hidden">
-    <div class="modal-window">
-      <div class="modal-header">
-        <span>Sweep Briefing (generated from stored sweep data)</span>
-        <button class="modal-close" id="btn-close-briefing">✕</button>
-      </div>
-      <div class="modal-body">
-        <div id="briefing-markdown-content" style="line-height:1.6; font-size:13px; color:var(--text-main);"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- MODAL 3: SEARCH RESULTS -->
-  <div id="modal-search-results" class="modal-overlay hidden">
-    <div class="modal-window" style="width:650px;">
-      <div class="modal-header">
-        <span id="search-query-display">Search Results</span>
-        <button class="modal-close">✕</button>
-      </div>
-      <div class="modal-body" id="search-results-list" style="max-height:400px;"></div>
-    </div>
-  </div>
-
-  <!-- MODAL 4: SAVE GEOFENCE -->
-  <div id="modal-save-geofence" class="modal-overlay hidden">
-    <div class="modal-window" style="width:400px;">
-      <div class="modal-header">
-        <span>Save Monitored Geofence</span>
-        <button class="modal-close" id="btn-cancel-geofence">✕</button>
-      </div>
-      <div class="modal-body">
-        <label style="display:block; margin-bottom:4px; font-size:11px;">Geofence Name:</label>
-        <input type="text" id="geofence-name-input" class="form-input" style="width:100%; background:#000; border:1px solid var(--border-hud); color:#fff; padding:6px; font-size:12px; margin-bottom:12px;" value="Strait of Hormuz Watch Zone">
-        <button id="btn-save-geofence" class="action-btn primary" style="width:100%; justify-content:center;">
-          ✓ Confirm & Activate Watch Zone
-        </button>
-      </div>
-    </div>
-  </div>
-
-  <!-- TOAST NOTIFICATIONS -->
-  <div id="toast-container" class="toast-container"></div>
-
-  <!-- SCRIPT BOOTSTRAP -->
-  <script src="/assets/html.js"></script>
-  <script src="/assets/globe_map.js"></script>
-  <script src="/assets/timeline_4d.js"></script>
-  <script src="/assets/sweep_delta_hud.js"></script>
-  <script src="/assets/visual_studio.js"></script>
-  <script src="/assets/app.js"></script>
+  <datalist id="area-names"></datalist>
+  <div id="tip" class="card hidden" role="tooltip"></div>
+  <div id="toast-container" popover="manual"></div>
+  <noscript>LocalOSINT needs JavaScript.</noscript>
 </body>
 </html>

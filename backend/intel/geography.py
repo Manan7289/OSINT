@@ -131,6 +131,10 @@ class Geography:
                 self._districts[country] = regions
         return self._districts[country]
 
+    def district_countries(self) -> List[str]:
+        """Countries whose district boundaries the owner imported."""
+        return sorted(p.stem for p in self.district_dir.glob("[A-Z][A-Z].json"))
+
     def region(self, region_id: str) -> Optional[Region]:
         if region_id in self.countries:
             return self.countries[region_id]

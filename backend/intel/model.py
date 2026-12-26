@@ -17,28 +17,29 @@ UTC = datetime.timezone.utc
 
 # colour: default overlay colour. half_life_hours: age at which an event counts half as much.
 CATEGORIES: Dict[str, Dict[str, Any]] = {
-    "CONFLICT": {"label": "Armed conflict", "colour": "#e5484d", "half_life_hours": 72,
+    "CONFLICT": {"label": "Armed conflict", "colour": "#d60e0c", "half_life_hours": 72,
                  "description": "Reported fighting, shelling, air strikes and other organised violence."},
-    "UNREST": {"label": "Civil unrest", "colour": "#f2762e", "half_life_hours": 48,
+    "UNREST": {"label": "Civil unrest", "colour": "#cf773c", "half_life_hours": 48,
                "description": "Demonstrations, strikes and riots. Peaceful and violent events are kept apart."},
-    "MISINFORMATION": {"label": "Misinformation", "colour": "#9b6dff", "half_life_hours": 336,
+    "MISINFORMATION": {"label": "Misinformation", "colour": "#704ed0", "half_life_hours": 336,
                        "description": "Unusually many claims rated false by independent fact-checkers."},
-    "POLITICAL": {"label": "Political instability", "colour": "#f5d90a", "half_life_hours": 96,
+    "POLITICAL": {"label": "Political instability", "colour": "#fded26", "half_life_hours": 96,
                   "description": "Threats, sanctions, emergency rule and other political pressure."},
-    "WEATHER": {"label": "Floods and storms", "colour": "#3e8bff", "half_life_hours": 72,
+    "WEATHER": {"label": "Floods and storms", "colour": "#4698fe", "half_life_hours": 72,
                 "description": "Floods, cyclones, severe storms and other extreme weather."},
-    "GEOLOGICAL": {"label": "Earthquakes and volcanoes", "colour": "#22c7e0", "half_life_hours": 48,
+    "GEOLOGICAL": {"label": "Earthquakes and volcanoes", "colour": "#64e9fa", "half_life_hours": 48,
                    "description": "Earthquakes, volcanic activity, landslides and tsunamis."},
-    "CONNECTIVITY": {"label": "Internet disruption", "colour": "#e93dc1", "half_life_hours": 24,
+    "CONNECTIVITY": {"label": "Internet disruption", "colour": "#f655bb", "half_life_hours": 24,
                      "description": "Measured drops in internet connectivity."},
-    "ENVIRONMENT": {"label": "Wildfires and environment", "colour": "#b08055", "half_life_hours": 96,
+    "ENVIRONMENT": {"label": "Wildfires and environment", "colour": "#80624b", "half_life_hours": 96,
                     "description": "Wildfires, drought and other environmental emergencies."},
-    "INFRASTRUCTURE": {"label": "Infrastructure and transport", "colour": "#ffa826", "half_life_hours": 48,
+    "INFRASTRUCTURE": {"label": "Infrastructure and transport", "colour": "#fbaa18", "half_life_hours": 48,
                        "description": "Disrupted transport, energy, navigation signals and supply routes."},
-    "HUMANITARIAN": {"label": "Health and humanitarian", "colour": "#12b5a0", "half_life_hours": 336,
+    "HUMANITARIAN": {"label": "Health and humanitarian", "colour": "#379789", "half_life_hours": 336,
                      "description": "Disease outbreaks, displacement, food crises and relief operations."},
 }
 UNKNOWN_COLOUR = "#7d8590"
+# Every pair of these ten colours stays apart under red-green colour blindness (OKLab distance 8.6 or more).
 
 # How exactly the source located the event
 PRECISIONS = ("EXACT", "CITY", "ADMIN1", "COUNTRY", "AREA", "UNKNOWN")

@@ -17,6 +17,8 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field, model_validator
 
 from backend.alerts.alert_engine import alert_engine
+from backend.collectors.feed_client import is_offline
+from backend.core import config
 from backend.core.database import db
 from backend.intel import exports, personal
 from backend.intel.claims import from_claimreview
@@ -70,7 +72,8 @@ Filtered = Annotated[Filters, Depends(Filters)]
 
 @router.get("/config")
 def get_config() -> Dict[str, Any]:
-    return {"categories": live.categories(), "unknown_colour": UNKNOWN_COLOUR, "reliability": RELIABILITY, "max_hours": MAX_HOURS}
+    return {"categories": live.categories(), "unknown_colour": UNKNOWN_COLOUR, "reliability": RELIABILITY, "max_hours": MAX_HOURS,
+            "offline": is_offline(db), "offline_fixed": config.OFFLINE_MODE, "districts": geography.district_countries()}
 
 
 @router.get("/regions")
