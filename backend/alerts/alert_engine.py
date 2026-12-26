@@ -17,6 +17,7 @@ import urllib.request
 from backend.collectors.feed_client import is_offline
 from backend.core.config import TRACK_RETENTION_DAYS
 from backend.core.database import DatabaseManager, db
+from backend.core.tls import tls_context
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,7 @@ class AlertEngine:
                     msg_text = f"[{severity}] {alert_title}\n{alert_description}"
                     body = json.dumps({"chat_id": tg_chat_id, "text": msg_text}).encode("utf-8")
                     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": "LocalOSINT/3.0"})
-                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    with urllib.request.urlopen(req, timeout=5.0, context=tls_context()) as resp:
                         dispatched["telegram"] = resp.status == 200
                 except Exception as e:
                     logger.warning(f"Telegram alert failed: {type(e).__name__}")
@@ -134,7 +135,7 @@ class AlertEngine:
                     }
                     body = json.dumps({"embeds": [embed], "allowed_mentions": {"parse": []}}).encode("utf-8")
                     req = urllib.request.Request(discord_url, data=body, headers={"Content-Type": "application/json", "User-Agent": "LocalOSINT/3.0"})
-                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    with urllib.request.urlopen(req, timeout=5.0, context=tls_context()) as resp:
                         dispatched["discord"] = resp.status in (200, 204)
                 except Exception as e:
                     logger.warning(f"Discord webhook failed: {type(e).__name__}")

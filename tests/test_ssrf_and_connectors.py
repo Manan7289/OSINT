@@ -7,6 +7,7 @@ import datetime
 import ipaddress
 import socket
 import ssl
+import urllib.error
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from backend.collectors import feed_client
 from backend.collectors import orchestrator as orch_module
 from backend.collectors.orchestrator import (
     BlockedAddressError,
@@ -26,7 +28,7 @@ from backend.collectors.orchestrator import (
     _validate_outbound_url,
     normalize_target,
 )
-from backend.core import config
+from backend.core import config, tls
 from backend.core.database import IMPLEMENTED_CONNECTORS, DatabaseManager
 from backend.core.security import circuit_breaker
 
@@ -149,6 +151,47 @@ async def test_pinned_tls_still_verifies_the_real_host_name(monkeypatch, tmp_pat
                 await client.get(f"https://other.example:{port}/")
     finally:
         server.close()
+
+
+@pytest.mark.asyncio
+async def test_outgoing_https_adds_certifi_and_keeps_every_check(monkeypatch, tmp_path):
+    known, unknown = tmp_path / "known", tmp_path / "unknown"
+    known.mkdir(), unknown.mkdir()
+    pair, strange = _self_signed("localhost", known), _self_signed("localhost", unknown)
+    wrong_name = _self_signed("other.example", tmp_path)
+    bundle = tmp_path / "bundle.pem"
+    bundle.write_text(open(pair[0]).read() + open(wrong_name[0]).read())
+
+    async def serve(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        await writer.drain()
+        writer.close()
+
+    async def fetch(certificate):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*certificate)
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=context)
+        try:
+            return await asyncio.to_thread(feed_client.fetch_json, f"https://localhost:{server.sockets[0].getsockname()[1]}/")
+        finally:
+            server.close()
+
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    monkeypatch.setenv("no_proxy", "localhost")
+    monkeypatch.setattr(tls.certifi, "where", lambda: str(bundle))
+    system = ssl.create_default_context().cert_store_stats()["x509_ca"]
+    tls.tls_context.cache_clear()
+    try:
+        context = tls.tls_context()
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+        assert context.cert_store_stats()["x509_ca"] == system + 2  # added to the system's list, not instead of it
+        assert await fetch(pair) == {}
+        for refused in (strange, wrong_name):
+            with pytest.raises(urllib.error.URLError, match="CERTIFICATE_VERIFY_FAILED"):
+                await fetch(refused)
+    finally:
+        tls.tls_context.cache_clear()
 
 
 # --- Connector handlers against canned responses ------------------------------

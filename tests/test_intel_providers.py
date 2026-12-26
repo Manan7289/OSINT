@@ -171,7 +171,7 @@ def test_http_get_retries_and_respects_retry_after(monkeypatch):
     answers = [urllib.error.HTTPError("https://x.example/?key=secret", 503, "busy", {"Retry-After": "7"}, None), OSError("reset"), FakeResponse(b"ok")]
     pauses = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, context):
         answer = answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -185,7 +185,7 @@ def test_http_get_retries_and_respects_retry_after(monkeypatch):
 def test_http_get_does_not_retry_refusals_or_leak_the_address(monkeypatch):
     calls = []
 
-    def urlopen(request, timeout):
+    def urlopen(request, timeout, context):
         calls.append(1)
         raise urllib.error.HTTPError(request.full_url, 403, "no", {}, None)
 
@@ -254,3 +254,24 @@ def test_catalogue_is_complete():
     for provider in build_providers().values():
         assert provider.name and provider.coverage and provider.licence and provider.reliability in "ABCDF"
     assert parse_time("Tue, 10 Mar 2026 10:00:00 GMT") == datetime.datetime(2026, 3, 10, 10, tzinfo=datetime.timezone.utc)
+
+
+@pytest.mark.parametrize("data,expected", [
+    (b"\n  <!DOCTYPE html><html><body>Please enable JavaScript</body></html>", "sent a web page instead of a feed"),
+    (b'<?xml version="1.0"?>\n<!DOCTYPE html PUBLIC "x"><html><body>JavaScript</body></html>', "sent a web page instead of a feed"),
+    (b"", "sent an empty answer"),
+    (b"<rss><channel><item><title>Tom & Jerry</title></item></channel></rss>", "ParseError at line 1, column"),
+])
+def test_an_unreadable_feed_says_what_came_instead(monkeypatch, data, expected):
+    feed = NewsFeed({"id": "x", "name": "X", "url": "https://x.example/feed"})
+    monkeypatch.setattr(feed, "get", lambda *a, **k: data)
+    with pytest.raises(ProviderError, match=expected) as error:
+        feed.fetch()
+    assert "Jerry" not in str(error.value) and "JavaScript" not in str(error.value)
+
+
+def test_blank_lines_before_the_xml_declaration_are_tolerated(monkeypatch):
+    feed = NewsFeed({"id": "x", "name": "X", "url": "https://x.example/feed"})
+    item = b"<item><title>T</title><link>https://x.example/1</link><pubDate>Tue, 10 Mar 2026 10:00:00 GMT</pubDate></item>"
+    monkeypatch.setattr(feed, "get", lambda *a, **k: b'\n\n<?xml version="1.0" encoding="utf-8"?><rss><channel>' + item + b"</channel></rss>")
+    assert [a["title"] for a in feed.fetch()] == ["T"]

@@ -17,6 +17,7 @@ import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.core.config import rate_limiter
+from backend.core.tls import tls_context
 from backend.intel.model import IntelEvent, utcnow
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ def http_get(url: str, *, headers: Optional[Dict[str, str]] = None, body: Option
     for attempt in range(1, attempts + 1):
         try:
             request = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip", **(headers or {})})
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with urllib.request.urlopen(request, timeout=timeout, context=tls_context()) as response:
                 stream = gzip.GzipFile(fileobj=response) if response.headers.get("Content-Encoding") == "gzip" else response
                 data = stream.read(MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
