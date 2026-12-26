@@ -4,7 +4,7 @@
  */
 import { address, cancel, get, intel, send } from './api.js';
 import { ago, byId, day, html, link, loadScript, plural, position, put, webUrl, when, words } from './html.js';
-import { data, eventVisible, set, state } from './store.js';
+import { data, eventVisible, isPlaced, set, state } from './store.js';
 import { world } from './geo.js';
 import { band, chart, chip, icon, labelOf, severityWord } from './style.js';
 import { bars, opinion, pair } from './charts.js';
@@ -154,8 +154,9 @@ async function event(view, stay) {
   if (!stay) loading('Event');
   const e = await get('inspector', intel(`/events/${encodeURIComponent(view.id)}`));
   if (!e) return;
-  if (e.lat != null) view.point = { lat: e.lat, lon: e.lon };
-  globeMap.select({ point: view.point });
+  const placed = isPlaced(e);
+  if (placed) view.point = { lat: e.lat, lon: e.lon };
+  globeMap.select(placed ? { point: view.point } : { area: e.admin1 || e.country });
   const c = e.confidence, supports = e.evidence.filter(x => x.stance === 'SUPPORTS'), against = e.evidence.filter(x => x.stance === 'CONTRADICTS'), context = e.evidence.filter(x => x.stance === 'CONTEXT');
   const list = items => html`<ul class="plain evidence">${items.map(x => html`<li>${link(x.url, x.title || x.source_name)}<div class="quiet">${x.source_name}, grade <abbr title="${data.reliability?.[x.reliability] || ''}">${x.reliability}</abbr>${x.published_at ? `, ${when(x.published_at)}` : ''}. Original source: ${x.lineage}</div></li>`)}</ul>`;
   show(view, e.title, html`${chip(e.category, false)} ${labelOf(e.category)}, ${words(e.event_type).toLowerCase()}. ${stateMark(e.state)}`, html`
@@ -163,13 +164,13 @@ async function event(view, stay) {
     <dl class="facts">${fact('Time', html`${when(e.event_time)} <span class="quiet">${ago(e.event_time, now())}</span>`)}${fact('Status', e.status === 'ONGOING' ? 'Ongoing' : words(e.status))}
       ${fact('Severity', html`${severityWord(e.severity)} <span class="quiet">${e.severity.toFixed(2)} of 1. ${e.severity_basis}</span>`)}${VIOLENCE[e.violence] && fact('Character', VIOLENCE[e.violence])}
       ${fact('Confidence', html`${confidenceMark(c.level)} <span class="quiet">${plural(c.independent_sources, 'independent source')}${c.contradicting_sources ? `, ${c.contradicting_sources} against` : ''}. Score ${c.score.toFixed(2)}, which ranks evidence and is not a probability.</span>`)}
-      ${fact('Freshness', html`${words(e.freshness.level)}`)}${fact('Place', html`${[e.place, ...Object.values(e.region_names || {}).reverse()].filter((v, i, a) => v && a.indexOf(v) === i).join(', ') || 'Not known'} <span class="quiet">${PRECISION[e.precision]}${e.lat != null ? `. ${position(e.lat, e.lon)}` : ''}</span>`)}
+      ${e.signals && fact('Signals', e.signals.text)}${fact('Freshness', html`${words(e.freshness.level)}`)}${fact('Place', html`${[e.place, ...Object.values(e.region_names || {}).reverse()].filter((v, i, a) => v && a.indexOf(v) === i).join(', ') || 'Not known'} <span class="quiet">${PRECISION[e.precision]}${placed ? `. ${position(e.lat, e.lon)}` : ''}</span>`)}
       ${Object.entries(e.measures || {}).map(([k, v]) => fact(words(k), typeof v === 'object' ? JSON.stringify(v) : v))}${webUrl(e.url) && fact('Record', link(e.url, 'Open at the source'))}</dl>
     ${section('Evidence', html`${supports.length > 0 ? list(supports) : html`<p>No evidence is stored.</p>`}${against.length > 0 && html`<h4>Against</h4>${list(against)}`}${context.length > 0 && html`<h4>Background</h4>${list(context)}`}${state.dataset === 'live' && !state.at && button('add-evidence', 'Add evidence', { id: e.event_id })}`)}
     ${e.reports.length > 1 && section('Merged reports', html`<p class="quiet">Several sources described the same event. They are counted once.</p><ul class="plain">${e.reports.map(r => html`<li>${link(r.url, r.title)}<div class="quiet">${r.provider}, ${when(r.event_time)}, ${severityWord(r.severity).toLowerCase()}</div></li>`)}</ul>`)}
     ${e.revisions.length > 1 && section('How the report changed', html`<ol class="plain revisions">${e.revisions.map(r => html`<li><span class="quiet">${when(r.known_at)}</span> ${r.title}<div class="quiet">${severityWord(r.severity)}, ${words(r.status || '').toLowerCase()}</div></li>`)}</ol>`, { open: false })}
     ${e.nearby.length > 0 && section('Near in place and time', html`<p class="quiet">Other categories within 150 km and 48 h. Being close does not mean one caused the other.</p><ul class="rows">${e.nearby.map(n => html`<li><button type="button" class="row" data-act="event" data-id="${n.event_id}">${chip(n.category)}<span class="row-main"><span class="row-title">${n.title}</span><span class="quiet">${n.distance_km} km away, ${n.hours_apart} h apart</span></span></button></li>`)}</ul>`)}`,
-  html`${e.lat != null && button('fly', 'Show on map', { lat: e.lat, lon: e.lon, zoom: 8 })}${e.country && button('region', 'Open area', { id: e.admin1 || e.country })}${button('note', 'Add note', { id: e.event_id })}`);
+  html`${placed && button('fly', 'Show on map', { lat: e.lat, lon: e.lon, zoom: 8 })}${e.country && button('region', 'Open area', { id: e.admin1 || e.country })}${button('note', 'Add note', { id: e.event_id })}`);
 }
 
 function eventList(view) {

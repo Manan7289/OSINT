@@ -4,7 +4,7 @@
  */
 import { address, cancel, get } from './api.js';
 import { ago, byId, debounce, html, plural, put, words } from './html.js';
-import { announce, areaView, assetLayer, assetVisible, data, eventVisible, onChange, set, state } from './store.js';
+import { announce, areaView, assetLayer, assetVisible, data, eventVisible, isPlaced, onChange, set, state } from './store.js';
 import { areaAt, circle, countryAt, loadDistricts, loadPlaces, loadStates, loadWorld, PROJECT, world } from './geo.js';
 import { chip, clearSprites, labelOf, severityWord } from './style.js';
 import { DISTRICTS_FROM, STATES_FROM } from './paint.js';
@@ -62,7 +62,7 @@ class GlobeMapEngine {
   renderLayers() {
     this.scene.assets = [...this.items.values()].filter(i => assetVisible(i.p));
     this.scene.events = data.events.filter(eventVisible);
-    this.scene.eventItems = this.scene.events.filter(e => e.lat != null).map(e => { const [x, y] = PROJECT.mercator(e.lon, e.lat); return { x, y, lat: e.lat, lon: e.lon, e }; });
+    this.scene.eventItems = this.scene.events.filter(isPlaced).map(e => { const [x, y] = PROJECT.mercator(e.lon, e.lat); return { x, y, lat: e.lat, lon: e.lon, e }; });
     this.views(v => v.request('marks'));
     announce('visible');
   }

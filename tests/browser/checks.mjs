@@ -28,6 +28,15 @@ export const checks = {
     assert.match(await page.textContent('#inspector-body'), /Nothing can be said|No source/);
   },
 
+  async reports_known_only_by_country_get_no_marker({ open, base }) {
+    const add = async (title, extra) => { const r = await fetch(`${base}api/v1/intel/events`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: base.slice(0, -1) }, body: JSON.stringify({ category: 'POLITICAL', title, event_time: new Date(Date.now() - 3600000).toISOString(), severity: 0.5, evidence: [{ source_name: 'Test', url: 'https://example.org/p', title, reliability: 'C' }], ...extra }) }); assert.ok(r.ok, await r.text()); };
+    await add('Somewhere in Peru', { lat: -9.2, lon: -75, precision: 'COUNTRY' }); await add('In Lima', { lat: -12.05, lon: -77.04, precision: 'CITY' });
+    const page = await open({ sample: false }); await page.waitForFunction(() => window.globeMap.scene.events.length >= 2);
+    const titles = await page.evaluate(() => window.globeMap.scene.eventItems.map(i => i.e.title)); assert.ok(titles.includes('In Lima')); assert.ok(!titles.includes('Somewhere in Peru'));
+    await page.click('[data-panel=events]'); await page.click('#event-list button:has-text("Somewhere in Peru")'); await page.waitForFunction(() => /Only the country is known/.test(document.querySelector('#inspector-body').textContent));
+    assert.equal(await page.locator('#inspector [data-act=fly]').count(), 0); assert.equal(await page.evaluate(() => window.globeMap.scene.selected), 'PE');
+  },
+
   async map_and_globe_draw_the_same_set_for_every_filter({ open }) {
     const page = await open(), box = [22, 2, 48, 28];
     const settings = [{}, { hidden: { CONFLICT: true } }, { filters: { minSeverity: 0.6 } }, { filters: { minSeverity: 0, confidence: 'HIGH' } }, { filters: { confidence: 'LOW', violence: 'REPORTED' } }, { hidden: { CONFLICT: false }, layers: { SATELLITE: false, VESSEL: false } }, { overlays: { events: false } }];

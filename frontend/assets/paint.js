@@ -4,7 +4,7 @@
  *
  * A view is { projection, scale, ox, oy, w, h, ratio, zoom, copies, line }: a point u in map units is drawn at u * scale - o.
  */
-import { areaView, data, nothingCovered, state } from './store.js';
+import { areaView, data, isPlaced, nothingCovered, state } from './store.js';
 import { circle, geometryPath, landPath, PROJECT, world } from './geo.js';
 import { band, chart, colourOf, drawGlyph, inkOn, texture } from './style.js';
 
@@ -107,7 +107,7 @@ export function paintHeat(ctx, view, events) {
   const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h }), c = canvas.getContext('2d', { willReadFrequently: true });
   const project = PROJECT[view.projection], r = Math.max(5, Math.min(16, 5 + view.zoom)) * (view.line || 1);
   for (const event of events) {
-    if (event.lat == null) continue;
+    if (!isPlaced(event)) continue;
     const [ux, uy] = project(event.lon, event.lat);
     for (const copy of view.copies) {
       const x = ((ux + copy * 256) * view.scale - view.ox) / step, y = (uy * view.scale - view.oy) / step;
@@ -151,25 +151,27 @@ export function paintLabels(ctx, view) {
     ctx.strokeStyle = halo; ctx.lineWidth = 3 * line; ctx.strokeText(text, x, y); ctx.fillStyle = colour; ctx.fillText(text, x, y);
   };
   const areas = world.countries.filter(c => !divided.has(c.id)).concat(...detailed.map(c => world.states.get(c.id)));
-  const ranked = areas.map(area => ({ area, style: state.overlays.regions ? areaStyle(area.level === 'country' ? data.regions.get(area.id) : data.admin1.get(area.country)?.get(area.id)) : null }));
-  ranked.sort((a, b) => Boolean(b.style) - Boolean(a.style) || b.area.area - a.area.area);
-  for (const { area, style } of ranked) {
+  const ranked = areas.map(area => ({ area, entry: area.level === 'country' ? data.regions.get(area.id) : data.admin1.get(area.country)?.get(area.id) }))
+    .map(r => ({ ...r, style: state.overlays.regions ? areaStyle(r.entry) : null, unplaced: state.overlays.events ? areaView(r.entry).unplaced : [] }));
+  ranked.sort((a, b) => Boolean(b.style) - Boolean(a.style) || (b.unplaced.length > 0) - (a.unplaced.length > 0) || b.area.area - a.area.area);
+  for (const { area, style, unplaced } of ranked) {
     const width = (area.bbox[2] - area.bbox[0]) / 360 * 256 * view.scale, size = (area.level === 'country' ? 12 : 11) * line;
-    if (!style && width < area.name.length * 8 * line) continue;
+    if (!style && !unplaced.length && width < area.name.length * 8 * line) continue;
     const spot = spotOf(area, ...area.label);
     for (const copy of view.copies) {
       const at = view.at(spot, copy); if (!at || !inView(view, ...at, 40)) continue;
       const [x, y] = at;
       ctx.font = `600 ${size}px ${FONT}`;
-      const text = measure(ctx, area.name), marks = style ? [style.primary, ...style.others].slice(0, 5) : [], chip = 15 * line, half = Math.max(text, marks.length * (chip + 2 * line)) / 2 + 3 * line;
+      const text = measure(ctx, area.name), filled = style ? [style.primary, ...style.others] : [], marks = [...filled, ...unplaced].slice(0, 5), chip = 15 * line, half = Math.max(text, marks.length * (chip + 2 * line)) / 2 + 3 * line;
       if (!free([x - half, y - size, x + half, y + size + (marks.length ? chip : 0)])) continue;
       if (state.overlays.labels) write(area.name, x, y, size, style ? t.ink : t.muted, style ? 600 : 400, view.tiles ? t.halo : style ? t.halo : t.land);
       marks.forEach((c, i) => {
         const cx = x + (i - (marks.length - 1) / 2) * (chip + 2 * line), cy = y + size * 0.75 + chip / 2, colour = colourOf(c.category);
-        ctx.setLineDash([]); ctx.fillStyle = t.halo; ctx.beginPath(); ctx.roundRect(cx - chip / 2 - line, cy - chip / 2 - line, chip + 2 * line, chip + 2 * line, 3 * line); ctx.fill();
+        ctx.setLineDash([]); ctx.globalAlpha = i < filled.length ? 1 : 0.6; ctx.fillStyle = t.halo; ctx.beginPath(); ctx.roundRect(cx - chip / 2 - line, cy - chip / 2 - line, chip + 2 * line, chip + 2 * line, 3 * line); ctx.fill();
         ctx.fillStyle = colour; ctx.beginPath(); ctx.roundRect(cx - chip / 2, cy - chip / 2, chip, chip, 2 * line); ctx.fill();
         drawGlyph(ctx, c.category, cx, cy, chip * 0.72, inkOn(colour), colour);
       });
+      ctx.globalAlpha = 1;
     }
   }
   if (!state.overlays.labels || !world.places || view.zoom < 4.5) return;

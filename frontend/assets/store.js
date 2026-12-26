@@ -94,13 +94,17 @@ export function assetVisible(p) {
   return !(f.minSpeedKts && (p.layer_type === 'AIRCRAFT' || p.layer_type === 'VESSEL') && (p.speed_kts ?? 0) < f.minSpeedKts);
 }
 
+/** Only these have a place that can be marked. The position of a country-wide report is just where the name stands. */
+export const isPlaced = e => e.lat != null && ['EXACT', 'CITY', 'AREA'].includes(e.precision);
+
 /** What an area shows: the most active category as fill, the rest as marks. Local incidents never fill it. */
 export function areaView(entry) {
   const f = state.filters;
   const shown = (entry?.categories || []).filter(c => isShown(c.category) && c.activity > 0
     && (c.max_severity == null || c.max_severity >= f.minSeverity) && rank(c.confidence) >= rank(f.confidence));
   const filled = shown.filter(c => c.shading === 'REGION').sort((a, b) => b.activity - a.activity);
-  return { primary: filled[0] || null, others: filled.slice(1), local: shown.filter(c => c.shading !== 'REGION') };
+  return { primary: filled[0] || null, others: filled.slice(1), local: shown.filter(c => c.shading !== 'REGION'),
+    unplaced: shown.filter(c => c.shading !== 'REGION' && c.placed_events === 0) };
 }
 
 /** No source was read for any category that is switched on, so nothing can be said about any area. */

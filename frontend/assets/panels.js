@@ -75,7 +75,7 @@ export function legend() {
     <dl><div><dt>Strength is activity</dt><dd>${BANDS.map(([, a, name]) => html`<span>${swatch(a)}${name}</span>`)}</dd></div>
     <div><dt>Texture is confidence</dt><dd><span>${swatch(0.7)}High</span><span>${swatch(0.7, 'lines')}Medium</span><span>${swatch(0.7, 'dots')}Low</span></dd></div>
     <div><dt>Marker edge is confidence, size is severity</dt><dd><span><i class="edge high"></i>High</span><span><i class="edge medium"></i>Medium</span><span><i class="edge low"></i>Low</span><span><i class="edge ring"></i>Breaking</span></dd></div></dl>
-    <p class="quiet">The fill is the most active category and the inner border the second. Boundaries show who holds an area in practice, as Natural Earth records it, not who has a claim to it. An area is only filled when several places or a serious event support it. ${data.summary.unplaced ? `${plural(data.summary.unplaced, 'event')} at sea or without a known country count for no area.` : ''}</p>`);
+    <p class="quiet">The fill is the most active category and the inner border the second. Boundaries show who holds an area in practice, as Natural Earth records it, not who has a claim to it. An area is only filled when several places or a source for the whole area support it. A faint badge at a name marks reports that are only known for the area as a whole. ${data.summary.unplaced ? `${plural(data.summary.unplaced, 'event')} at sea or without a known country count for no area.` : ''}</p>`);
 }
 
 /* ---------------------------------------------------------------- events */
