@@ -8,11 +8,11 @@ tests. No language model and no trained classifier takes part, and no number in 
 | Property | Question | Shown as |
 |---|---|---|
 | Severity | How bad was the event? | Size of the marker |
-| Confidence | How well is it evidenced? | Edge of the marker, texture of the area |
+| Confidence | How well is it evidenced? | Edge of the marker, texture of the circle |
 | Source reliability | How good is this source usually? | Grade A to F next to each source |
 | Freshness | How recent is it? | Fading, and the age in hours |
 
-The category is the colour. The activity of an area is the strength of its colour.
+The category is the colour. The activity in a circle is the strength of its colour.
 
 ## Events and evidence
 
@@ -27,8 +27,8 @@ low. The number ranks evidence. It is not the probability that the event happene
 depth, the alert level of GDACS, or the size of the drop in connectivity.
 
 **Precision** is taken over from the source and never improved. Only `EXACT`, `CITY` and the centre of an
-`AREA` are drawn as a marker. An event that is only known to be somewhere in a country appears in the lists, in the inspector and as a faint
-badge at the name of the country.
+`AREA` are drawn as a marker. An event that is only known to be somewhere in a country or state appears in the lists, in the inspector and as a
+badge at the name of that area.
 
 **Peaceful and violent** protest are separate values. A demonstration without a report of violence is never counted as violent. "Not
 stated" stays "not stated".
@@ -38,20 +38,34 @@ stated" stays "not stated".
 ## Freshness
 
 `decay = 0.5 ^ (age / half-life)`. The half-lives per category can be changed in the settings. Up to one half-life an event is fresh, up
-to three it is ageing, after that outdated. Outdated areas are drawn in grey. An event that is still going on ages from its last update.
+to three it is ageing, after that outdated. Outdated circles are drawn in grey. An event that is still going on ages from its last update.
 
-## Areas
+## Points and circles
 
-`activity = 1 − e^(−Σ severity × decay / 3)`, shown in four steps: low, moderate, high, very high.
+No country or state is ever filled, because a report says nothing about the rest of it. The map and the globe show where events happened:
 
-An area is filled only when the reports support it:
+- **One event** is a point.
+- **Several events close together** are enclosed by a circle on the ground. Events share a circle when they lie less than 100 km from its first
+  and most severe event, or less than 30 pixels when the view is so wide that 100 km would be smaller than that. So circles split up as you zoom in.
+- The circle reaches 25 km beyond the outermost event, because a town is known by its centre only. It is never drawn smaller than 26 pixels
+  in radius, so that it can be seen. **It is not the extent of the fighting or the flood.** Where a source gives a real outline, that
+  outline is drawn as well.
+- **A report that only names a country or state** has no place on the map. It stands as a badge at the name, strong when the area counts as active.
+
+The most active category fills the circle and the second is its inner ring. The rules are in `frontend/assets/circles.js`, and the distances are
+our own choice.
+
+## Activity
+
+`activity = 1 − e^(−Σ severity × decay / 3)`, shown in four steps: low, moderate, high, very high. It is worked out for each circle, and for each
+country and state in the inspector and the lists.
+
+A country or state counts as active, for example in "Most active areas", only when the reports support it:
 
 - a source documents the event for the whole area, such as a confirmed internet outage (next section), or
 - there are enough events in enough separate places: 3 events in 3 places more than 60 km apart for a country, 2 in 2 for a state.
 
-Otherwise the events are shown as points and the inspector says why the area has no fill. One incident never colours a country.
-
-The most active category fills the area and the second outlines it on the inside. Further ones appear as badges at the name.
+Otherwise the inspector says that the reports are local only, and why.
 
 ### Internet outages
 
@@ -61,7 +75,7 @@ traffic. It therefore only raises an alert below 25 % of its usual level, active
 is much more likely to be genuine ([Padmanabhan et al. 2023](https://cseweb.ucsd.edu/~snoeren/papers/shutdown-sigcomm23.pdf),
 [IODA 2024](https://blog.apnic.net/2024/09/11/ioda-internet-outage-detection-and-analysis/)). From this follows (`backend/intel/outages.py`):
 
-| Case | Fills the country | Grade |
+| Case | Counts for the whole country | Grade |
 |---|---|---|
 | Different signals drop at the same time (within 10 minutes, one round of probing) | yes, as one event with several sources | B each, A if long |
 | Routing or probing alone, 60 minutes or longer | yes | A |

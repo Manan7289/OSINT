@@ -32,7 +32,7 @@ Case data stays on your computer; only the lookups themselves leave it.
 
 **World view**
 - Ten categories of events on a flat map and a globe that always show the same data. Colour is the category,
-  strength the activity, texture the confidence. An area is only filled when the reports support it.
+  strength the activity, texture the confidence. One event is a point, several close together a circle. No country is filled.
 - Click a country or state for a summary, trends, events, evidence, contradictions, gaps and a
   comparison with earlier periods. Compare several areas side by side.
 - Every event lists its sources. Copies of one agency text count as one source.
@@ -215,7 +215,7 @@ answers, outages, screen sizes, contrast and keyboard use. Live services are not
 - The event sources are tested with canned responses. See [docs/PROVIDERS.md](docs/PROVIDERS.md) for what has been read live.
 - Public fact-check data rarely says where a claim spread, so the misinformation measure stays empty for most areas.
 - News is matched by words within one language. Reports in different languages are not joined.
-- District borders are not bundled, and areas are shaded per country and state only.
+- District borders are not bundled, and activity is worked out per country and state only.
 - Camera entries link to their source. Frames are not fetched.
 - C2PA support only detects a marker and does not validate signatures. GNSS interference zones are a
   heuristic based on reported position accuracy.

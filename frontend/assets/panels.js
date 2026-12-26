@@ -26,7 +26,7 @@ function layersPanel() {
   put(byId('panel-layers-body'), html`
     <fieldset><legend>Categories</legend><ul class="layer-rows">${Object.entries(data.categories).filter(([, c]) => c.enabled !== false).map(([k, c]) => html`<li><label class="check" title="${c.description}"><input type="checkbox" data-category="${k}">${chip(k, false)}<span>${c.label}</span><span class="count" data-count="${k}"></span></label></li>`)}</ul>
       <button type="button" class="link" id="only-none">Show all or none</button></fieldset>
-    <fieldset><legend>Map layers</legend>${toggle('overlays.regions', 'Area shading')}${slider('opacity.regions', 'Shading strength', { min: 0.2, max: 1, step: 0.05 })}${toggle('overlays.events', 'Event markers')}${slider('opacity.events', 'Marker strength', { min: 0.2, max: 1, step: 0.05 })}
+    <fieldset><legend>Map layers</legend>${toggle('overlays.regions', 'Activity circles')}${slider('opacity.regions', 'Circle strength', { min: 0.2, max: 1, step: 0.05 })}${toggle('overlays.events', 'Event markers')}${slider('opacity.events', 'Marker strength', { min: 0.2, max: 1, step: 0.05 })}
       ${toggle('overlays.heat', 'Event density')}${toggle('overlays.chokepoints', 'Sea passages')}${toggle('overlays.geofences', 'Watch zones')}${toggle('overlays.labels', 'Names')}
       ${data.districts?.length ? toggle('overlays.districts', 'District borders', html`<span class="count">${data.districts.join(', ')}</span>`) : ''}</fieldset>
     <fieldset><legend>Tracked assets</legend>${Object.entries(ASSET_NAMES).map(([k, name]) => toggle(`layers.${k}`, name, html`<span class="count" data-asset-count="${k}"></span>`))}${toggle('layers.GPS_JAMMING', 'GPS interference zones', html`<span class="count" data-asset-count="GPS_JAMMING"></span>`)}
@@ -75,7 +75,7 @@ export function legend() {
     <dl><div><dt>Strength is activity</dt><dd>${BANDS.map(([, a, name]) => html`<span>${swatch(a)}${name}</span>`)}</dd></div>
     <div><dt>Texture is confidence</dt><dd><span>${swatch(0.7)}High</span><span>${swatch(0.7, 'lines')}Medium</span><span>${swatch(0.7, 'dots')}Low</span></dd></div>
     <div><dt>Marker edge is confidence, size is severity</dt><dd><span><i class="edge high"></i>High</span><span><i class="edge medium"></i>Medium</span><span><i class="edge low"></i>Low</span><span><i class="edge ring"></i>Breaking</span></dd></div></dl>
-    <p class="quiet">The fill is the most active category and the inner border the second. Boundaries show who holds an area in practice, as Natural Earth records it, not who has a claim to it. An area is only filled when several places or a source for the whole area support it. A faint badge at a name marks reports that are only known for the area as a whole. ${data.summary.unplaced ? `${plural(data.summary.unplaced, 'event')} at sea or without a known country count for no area.` : ''}</p>`);
+    <p class="quiet">A single event is a point. Where several lie close together, a circle encloses them, never smaller than can be seen. Its fill is the most active category and its inner ring the second. Boundaries show who holds an area in practice, as Natural Earth records it, not who has a claim to it. A badge at a name marks reports that name the area but no place in it. ${data.summary.unplaced ? `${plural(data.summary.unplaced, 'event')} at sea or without a known country count for no area.` : ''}</p>`);
 }
 
 /* ---------------------------------------------------------------- events */

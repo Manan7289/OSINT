@@ -46,7 +46,29 @@ export const checks = {
     await page.evaluate(() => window.globeMap.switchMode('3D')); await inPage(page, ({ set }) => set({ hidden: { CONFLICT: false }, overlays: { events: true }, layers: { SATELLITE: true, VESSEL: true }, filters: { minSeverity: 0, confidence: 'LOW', violence: 'ANY' } }));
     await look(); for (const s of settings) { await inPage(page, ({ set }, v) => set(v), s); await sleep(250); round.push(await drawn(page, box)); }
     assert.ok(flat[0].length > 8); assert.notDeepEqual(flat[0], flat[1]);
+    assert.ok(await page.evaluate(async () => { const { eventCircles } = await import('/assets/circles.js'), e = window.globeMap.scene.events; return eventCircles(e, 4) === eventCircles(e, 4.1); }), 'both views get the same circles');
     flat.forEach((ids, i) => assert.deepEqual(round[i], ids, `filter ${JSON.stringify(settings[i])}`));
+  },
+
+  async events_are_points_or_circles_and_no_country_is_filled({ open }) {
+    const page = await open(); await page.click('[data-hours="168"]'); await inPage(page, ({ data }) => new Promise(done => { const look = () => (data.events.length > 100 && !data.loading ? setTimeout(done, 300) : setTimeout(look, 50)); look(); }));
+    const circles = zoom => page.evaluate(async z => (await import('/assets/circles.js')).eventCircles(window.globeMap.scene.events, z).map(c => ({ lat: c.lat, lon: c.lon, km: c.km, n: c.events.length, places: c.events.map(e => [e.lat, e.lon, e.precision]) })), zoom);
+    const wide = await circles(2.6), close = await circles(8); assert.ok(wide.length > 5);
+    for (const c of [...wide, ...close]) {
+      assert.ok(c.n > 1); assert.ok(c.places.every(p => ['EXACT', 'CITY', 'AREA'].includes(p[2])));
+      for (const [lat, lon] of c.places) assert.ok(Math.hypot((lat - c.lat) * 111.2, (lon - c.lon) * 111.2 * Math.cos(c.lat * Math.PI / 180)) <= c.km * 1.05, 'the circle encloses its events');
+    }
+    assert.ok(close.every(c => c.km < 135)); assert.ok(Math.max(...wide.map(c => c.km)) > 300);
+    // The colour of the ground in Ukraine far from any circle is the same with and without the layer
+    await page.evaluate(() => window.globeMap.flyTo(49, 32, 5.5)); await sleep(1500);
+    const tones = on => page.evaluate(async v => { (await import('/assets/store.js')).set({ overlays: { regions: v } }); await new Promise(r => setTimeout(r, 300)); const { map, areas, view } = window.globeMap.flat, { eventCircles } = await import('/assets/circles.js'), all = eventCircles(window.globeMap.scene.events, view.zoom);
+      const seen = { inside: [], outside: [] }, far = (a, b) => Math.hypot((a[0] - b.lat) * 111.2, (a[1] - b.lon) * 111.2 * Math.cos(a[0] * Math.PI / 180));
+      for (let lat = 46.7; lat < 51.4; lat += 0.35) for (let lon = 25; lon < 39; lon += 0.45) { const near = Math.min(...all.map(c => far([lat, lon], c) - c.km)), p = map.latLngToLayerPoint([lat, lon]).subtract(view.corner);
+        if (Math.abs(near) > 12) seen[near < 0 ? 'inside' : 'outside'].push([...areas.getImageData(Math.round(p.x * view.ratio), Math.round(p.y * view.ratio), 1, 1).data].join()); }
+      return seen; }, on);
+    const shown = await tones(true), bare = await tones(false);
+    assert.ok(shown.inside.length > 3 && shown.outside.length > 30); assert.deepEqual(shown.outside, bare.outside); assert.notDeepEqual(shown.inside, bare.inside);
+    const badge = await inPage(page, ({ data }) => import('/assets/store.js').then(m => m.areaBadges(data.regions.get('IR')).map(c => c.category))); assert.ok(badge.includes('CONNECTIVITY'));
   },
 
   async overlapping_categories_are_all_shown({ open }) {

@@ -97,14 +97,21 @@ export function assetVisible(p) {
 /** Only these have a place that can be marked. The position of a country-wide report is just where the name stands. */
 export const isPlaced = e => e.lat != null && ['EXACT', 'CITY', 'AREA'].includes(e.precision);
 
-/** What an area shows: the most active category as fill, the rest as marks. Local incidents never fill it. */
+/** What is active in an area. `local` are categories with too few reports to speak of activity across it. */
 export function areaView(entry) {
   const f = state.filters;
   const shown = (entry?.categories || []).filter(c => isShown(c.category) && c.activity > 0
     && (c.max_severity == null || c.max_severity >= f.minSeverity) && rank(c.confidence) >= rank(f.confidence));
   const filled = shown.filter(c => c.shading === 'REGION').sort((a, b) => b.activity - a.activity);
-  return { primary: filled[0] || null, others: filled.slice(1), local: shown.filter(c => c.shading !== 'REGION'),
-    unplaced: shown.filter(c => c.shading !== 'REGION' && c.placed_events === 0) };
+  return { shown, primary: filled[0] || null, others: filled.slice(1), local: shown.filter(c => c.shading !== 'REGION') };
+}
+
+let countryOnly = {};
+/** Categories with reports that name an area but no place in it. They stand at its name, so that no place is invented. `whole`: only what is known for the whole country. */
+export function areaBadges(entry, whole = false) {
+  if (countryOnly.events !== data.events) countryOnly = { events: data.events, keys: new Set(data.events.filter(e => e.precision === 'COUNTRY').map(e => `${e.country} ${e.category}`)) };
+  return areaView(entry).shown.filter(c => (c.placed_events == null ? c.shading === 'REGION' : c.events > c.placed_events && (!whole || countryOnly.keys.has(`${entry.id} ${c.category}`))))
+    .sort((a, b) => (b.shading === 'REGION') - (a.shading === 'REGION') || b.activity - a.activity);
 }
 
 /** No source was read for any category that is switched on, so nothing can be said about any area. */

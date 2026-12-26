@@ -33,7 +33,7 @@ The older parts (lookups, cases, entity resolution, image analysis, sweeps) are 
 | `store.js` | The one state: period, filters, layers, moment, selection. Everything else listens to it |
 | `api.js`, `load.js` | Reading data. A newer question cancels the older one with the same key, so an old answer can never replace a new one |
 | `globe_map.js` | The scene: what is visible, selected, hovered |
-| `paint.js`, `marks.js`, `style.js` | Drawing of areas, labels and markers on a canvas |
+| `paint.js`, `circles.js`, `marks.js`, `style.js` | Drawing of borders, activity circles, labels and markers on a canvas |
 | `map2d.js`, `globe3d.js` | Two cameras on the same scene. The map uses Leaflet, the globe paints areas into the texture of the sphere |
 | `inspector.js`, `panels.js`, `timeline_4d.js`, `dialogs.js`, `commands.js` | The parts around the map |
 

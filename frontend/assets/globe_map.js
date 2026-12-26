@@ -53,7 +53,7 @@ class GlobeMapEngine {
     if (has('theme', 'basemap', 'offline')) this.flat.basemap();
     if (has('hidden', 'layers', 'overlays', 'filters', 'opacity', 'events', 'categories', 'assets', 'chokepoints')) this.renderLayers();
     if (has('categories')) clearSprites();
-    if (has('hidden', 'overlays', 'filters', 'opacity', 'regions', 'coverage', 'geofences', 'categories', 'theme') || (has('events') && (state.overlays.heat || this.hadShapes || data.events.some(e => e.geometry))) || (has('layers', 'assets') && this.hadAreas !== data.areas)) { this.hadAreas = data.areas; this.hadShapes = data.events.some(e => e.geometry); this.views(v => v.request('areas', 'marks')); }
+    if (has('hidden', 'overlays', 'filters', 'opacity', 'regions', 'coverage', 'geofences', 'categories', 'theme') || (has('events') && (state.overlays.regions || state.overlays.heat || this.hadShapes || data.events.some(e => e.geometry))) || (has('layers', 'assets') && this.hadAreas !== data.areas)) { this.hadAreas = data.areas; this.hadShapes = data.events.some(e => e.geometry); this.views(v => v.request('areas', 'marks')); }
     if (has('overlays')) this.moved();
     if (has('at', 'dataset')) { this.clearAssets(); this.fetchLayers(); }
   }
@@ -234,7 +234,7 @@ function describeArea(area, entry) {
   if (area.level === 'admin2') return html`<strong>${area.name}</strong><div class="quiet">District. Click to read its reports.</div>`;
   const { primary, others, local } = areaView(entry), rows = [primary, ...others].filter(Boolean).slice(0, 4);
   return html`<strong>${area.name}</strong>${rows.length ? rows.map(c => html`<div class="hover-row">${chip(c.category)}<span>${labelOf(c.category)}</span><span class="quiet">${words(c.confidence)} confidence, ${c.newest_age_hours == null ? words(c.freshness).toLowerCase() : `${Math.round(c.newest_age_hours)} h old`}</span></div>`)
-    : html`<div class="quiet">${local.length ? `${plural(local.reduce((n, c) => n + c.events, 0), 'local report')}. Too few to shade the area.` : 'No reports match. This is not proof that nothing happened.'}</div>`}`;
+    : html`<div class="quiet">${local.length ? `${plural(local.reduce((n, c) => n + c.events, 0), 'local report')}. Too few to speak of activity across the area.` : 'No reports match. This is not proof that nothing happened.'}</div>`}`;
 }
 
 function describeHit(hit) {

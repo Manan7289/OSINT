@@ -21,7 +21,7 @@ FRESHNESS_LEVELS = ((1.0, "FRESH"), (3.0, "AGEING"), (float("inf"), "OUTDATED"))
 
 ACTIVITY_SCALE = 3.0  # decayed severity at which activity reaches 63 %
 
-# A region is only shaded when its activity is spread out or documented for the whole region
+# A region only counts as active when its events are spread out or documented for the whole region
 MIN_EVENTS = {"country": 3, "admin1": 2, "admin2": 1}
 MIN_PLACES = {"country": 3, "admin1": 2, "admin2": 1}
 PLACE_DISTANCE_KM = 60.0
@@ -123,9 +123,9 @@ def contributions(events: List[Dict[str, Any]], fresh: List[Dict[str, Any]]) -> 
 
 
 def shading_rule(events: List[Dict[str, Any]], level: str) -> Dict[str, Any]:
-    """Decides whether a whole region may be coloured, and says why.
+    """Decides whether a whole region may be called active, and says why.
 
-    REGION: the activity covers the region. LOCAL: only points or a badge may be drawn.
+    REGION: the activity covers the region. LOCAL: single places only. The map fills no region in either case.
     """
     wide = [e for e in events if e["precision"] == ("COUNTRY" if level == "country" else "ADMIN1") and e.get("region_wide")]
     if wide:
@@ -142,7 +142,7 @@ def shading_rule(events: List[Dict[str, Any]], level: str) -> Dict[str, Any]:
         return {"shading": "LOCAL", "reason": events[0]["signals"]["text"] if len(events) == 1 else
                 f"{len(events)} brief drops, each in a single IODA signal that no other signal confirms. Repeated drops of one signal count once."}
     return {"shading": "LOCAL", "reason": f"{len(events)} event{'s' if len(events) != 1 else ''} in {places or 'no exactly known'} "
-                                          f"place{'s' if places != 1 else ''}: too few to colour the region."}
+                                          f"place{'s' if places != 1 else ''}: too few to speak of activity across the region."}
 
 
 def summarise(events: List[Dict[str, Any]], level: str, at: datetime.datetime, half_lives: Dict[str, float]) -> List[Dict[str, Any]]:

@@ -1,10 +1,11 @@
 /**
- * Areas and labels. The map and the globe call the same functions: the map draws the areas on screen, the globe into
+ * Circles, borders and labels. The map and the globe call the same functions: the map draws the areas on screen, the globe into
  * the texture of the sphere. So both always show the same thing. Markers are in marks.js.
  *
  * A view is { projection, scale, ox, oy, w, h, ratio, zoom, copies, line }: a point u in map units is drawn at u * scale - o.
  */
-import { areaView, data, isPlaced, nothingCovered, state } from './store.js';
+import { areaBadges, data, isPlaced, nothingCovered, state } from './store.js';
+import { eventCircles } from './circles.js';
 import { circle, geometryPath, landPath, PROJECT, world } from './geo.js';
 import { band, chart, colourOf, drawGlyph, inkOn, texture } from './style.js';
 
@@ -12,12 +13,10 @@ const FONT = '"Atkinson Next", sans-serif';
 export const STATES_FROM = 4.6;    // zoom at which states or provinces replace the country fill
 export const DISTRICTS_FROM = 7.5;
 
-/** The shading of an area: colour is the category, strength the activity, texture the confidence, grey is outdated or not covered. */
-export function areaStyle(entry) {
-  const { primary, others, local } = areaView(entry);
-  if (!primary) return null;
-  const outdated = primary.freshness === 'OUTDATED', [, alpha, strength] = band(primary.activity);
-  return { primary, others, local, outdated, alpha, strength, colour: outdated ? '#7d8590' : colourOf(primary.category), confidence: outdated ? 'LOW' : primary.confidence };
+/** How a circle looks: colour is the most active category, strength its activity, texture its confidence, grey is outdated. */
+export function circleStyle({ categories: [primary, second] }) {
+  const outdated = primary.freshness === 'OUTDATED';
+  return { alpha: band(primary.activity)[1], colour: outdated ? '#7d8590' : colourOf(primary.category), confidence: outdated ? 'LOW' : primary.confidence, inner: second && colourOf(second.category) };
 }
 
 const inView = (view, x, y, pad = 0) => x >= -pad && y >= -pad && x <= view.w + pad && y <= view.h + pad;
@@ -42,7 +41,7 @@ export function paintAreas(ctx, view) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (tiles) ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   else { ctx.fillStyle = t.sea; ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height); }
-  const uncovered = nothingCovered(), detailed = statesShown(view), divided = new Set(detailed.map(c => c.id));
+  const uncovered = nothingCovered(), detailed = statesShown(view);
   const px = w => w * line / view.scale;
 
   for (const copy of view.copies) {
@@ -51,16 +50,12 @@ export function paintAreas(ctx, view) {
     if (state.overlays.regions) {
       ctx.globalAlpha = 1;
       if (uncovered && !tiles) fillTextured(ctx, view, land, '#7d8590', 0.16, 'LOW');
-      const areas = world.countries.filter(c => !divided.has(c.id)).concat(...detailed.map(c => world.states.get(c.id)));
-      for (const area of areas) {
-        const style = areaStyle(area.level === 'country' ? data.regions.get(area.id) : data.admin1.get(area.country)?.get(area.id));
-        if (!style || !boxVisible(view, copy, area.bbox)) continue;
-        const path = area.path(projection);
-        fillTextured(ctx, view, path, style.colour, style.alpha * state.opacity.regions, style.confidence);
-        if (style.others.length) {       // the second category outlines the area
-          ctx.save(); ctx.clip(path); ctx.strokeStyle = colourOf(style.others[0].category); ctx.globalAlpha = Math.min(1, state.opacity.regions + 0.1);
-          ctx.lineWidth = px(5); ctx.stroke(path); ctx.restore();
-        }
+      for (const spot of eventCircles(view.events || [], view.zoom)) {
+        const style = circleStyle(spot), path = pathOf(spot.geometry, projection), strength = state.opacity.regions;
+        fillTextured(ctx, view, path, style.colour, style.alpha * strength, style.confidence);
+        ctx.globalAlpha = Math.min(1, strength + 0.1);
+        if (style.inner) { ctx.save(); ctx.clip(path); ctx.strokeStyle = style.inner; ctx.lineWidth = px(9); ctx.stroke(path); ctx.restore(); }       // the second category
+        ctx.strokeStyle = style.colour; ctx.lineWidth = px(2); ctx.stroke(path);
       }
     }
     ctx.globalAlpha = 1; ctx.lineJoin = 'round';
@@ -76,6 +71,9 @@ export function paintAreas(ctx, view) {
   }
 }
 
+/** The drawing path of a geometry, kept with it for each projection. */
+const pathOf = (geometry, projection) => (geometry.paths ??= {})[projection] ??= geometryPath(geometry, projection);
+
 function fillTextured(ctx, view, path, colour, alpha, confidence) {
   ctx.globalAlpha = alpha; ctx.fillStyle = colour; ctx.fill(path, 'evenodd');
   const pattern = texture(ctx, confidence, view.ratio * (view.line || 1));
@@ -85,8 +83,7 @@ function fillTextured(ctx, view, path, colour, alpha, confidence) {
 /** Zones, circles and polygon records, plus the outline of what is hovered or selected. */
 function paintShapes(ctx, view, px) {
   const t = chart(), draw = (geometry, stroke, fill, dash, width = 1.5) => {
-    const path = geometry.paths?.[view.projection] || geometryPath(geometry, view.projection);
-    (geometry.paths ??= {})[view.projection] = path;
+    const path = pathOf(geometry, view.projection);
     if (fill) { ctx.globalAlpha = 0.14; ctx.fillStyle = fill; ctx.fill(path); ctx.globalAlpha = 1; }
     ctx.setLineDash(dash.map(px)); ctx.strokeStyle = stroke; ctx.lineWidth = px(width); ctx.stroke(path); ctx.setLineDash([]);
   };
@@ -141,7 +138,7 @@ function spotOf(key, lon, lat) {
   return spots.get(key);
 }
 
-/** Area names with the marks of further categories, then cities. Labels that would overlap are left out. */
+/** Area names with badges for reports that have no exact place, then cities. Labels that would overlap are left out. */
 export function paintLabels(ctx, view) {
   const t = chart(), taken = [], line = 1, detailed = statesShown(view), divided = new Set(detailed.map(c => c.id));
   flat(ctx, view); ctx.globalAlpha = 1; ctx.textBaseline = 'middle'; ctx.textAlign = 'center'; ctx.lineJoin = 'round';
@@ -150,24 +147,24 @@ export function paintLabels(ctx, view) {
     ctx.font = `${weight} ${size}px ${FONT}`;
     ctx.strokeStyle = halo; ctx.lineWidth = 3 * line; ctx.strokeText(text, x, y); ctx.fillStyle = colour; ctx.fillText(text, x, y);
   };
-  const areas = world.countries.filter(c => !divided.has(c.id)).concat(...detailed.map(c => world.states.get(c.id)));
+  const badged = state.overlays.regions || state.overlays.events, areas = world.countries.concat(...detailed.map(c => world.states.get(c.id)));
   const ranked = areas.map(area => ({ area, entry: area.level === 'country' ? data.regions.get(area.id) : data.admin1.get(area.country)?.get(area.id) }))
-    .map(r => ({ ...r, style: state.overlays.regions ? areaStyle(r.entry) : null, unplaced: state.overlays.events ? areaView(r.entry).unplaced : [] }));
-  ranked.sort((a, b) => Boolean(b.style) - Boolean(a.style) || (b.unplaced.length > 0) - (a.unplaced.length > 0) || b.area.area - a.area.area);
-  for (const { area, style, unplaced } of ranked) {
+    .map(r => ({ ...r, badges: badged ? areaBadges(r.entry, divided.has(r.area.id)) : [] })).filter(r => r.badges.length || !divided.has(r.area.id));
+  ranked.sort((a, b) => (b.badges.length > 0) - (a.badges.length > 0) || b.area.area - a.area.area);
+  for (const { area, badges } of ranked) {
     const width = (area.bbox[2] - area.bbox[0]) / 360 * 256 * view.scale, size = (area.level === 'country' ? 12 : 11) * line;
-    if (!style && !unplaced.length && width < area.name.length * 8 * line) continue;
+    if (!badges.length && width < area.name.length * 8 * line) continue;
     const spot = spotOf(area, ...area.label);
     for (const copy of view.copies) {
       const at = view.at(spot, copy); if (!at || !inView(view, ...at, 40)) continue;
       const [x, y] = at;
       ctx.font = `600 ${size}px ${FONT}`;
-      const text = measure(ctx, area.name), filled = style ? [style.primary, ...style.others] : [], marks = [...filled, ...unplaced].slice(0, 5), chip = 15 * line, half = Math.max(text, marks.length * (chip + 2 * line)) / 2 + 3 * line;
+      const text = measure(ctx, area.name), marks = badges.slice(0, 5), chip = 15 * line, half = Math.max(text, marks.length * (chip + 2 * line)) / 2 + 3 * line;
       if (!free([x - half, y - size, x + half, y + size + (marks.length ? chip : 0)])) continue;
-      if (state.overlays.labels) write(area.name, x, y, size, style ? t.ink : t.muted, style ? 600 : 400, view.tiles ? t.halo : style ? t.halo : t.land);
+      if (state.overlays.labels) write(area.name, x, y, size, marks.length ? t.ink : t.muted, marks.length ? 600 : 400, view.tiles || marks.length ? t.halo : t.land);
       marks.forEach((c, i) => {
         const cx = x + (i - (marks.length - 1) / 2) * (chip + 2 * line), cy = y + size * 0.75 + chip / 2, colour = colourOf(c.category);
-        ctx.setLineDash([]); ctx.globalAlpha = i < filled.length ? 1 : 0.6; ctx.fillStyle = t.halo; ctx.beginPath(); ctx.roundRect(cx - chip / 2 - line, cy - chip / 2 - line, chip + 2 * line, chip + 2 * line, 3 * line); ctx.fill();
+        ctx.setLineDash([]); ctx.globalAlpha = c.shading === 'REGION' ? 1 : 0.6; ctx.fillStyle = t.halo; ctx.beginPath(); ctx.roundRect(cx - chip / 2 - line, cy - chip / 2 - line, chip + 2 * line, chip + 2 * line, 3 * line); ctx.fill();
         ctx.fillStyle = colour; ctx.beginPath(); ctx.roundRect(cx - chip / 2, cy - chip / 2, chip, chip, 2 * line); ctx.fill();
         drawGlyph(ctx, c.category, cx, cy, chip * 0.72, inkOn(colour), colour);
       });
