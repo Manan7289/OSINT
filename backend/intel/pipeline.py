@@ -90,7 +90,6 @@ class IntelPipeline:
                 self._running.discard(provider_id)
 
     def _collect(self, provider: Provider, started: datetime.datetime) -> Dict[str, Any]:
-        covers = started - datetime.timedelta(days=provider.covers_days)
         past = parse_time(self.store.provider_history().get(provider.id, {}).get("last_success"))
         backlog = past is None or started - past > datetime.timedelta(days=2)
         if provider.kind == "EVENTS":
@@ -103,6 +102,7 @@ class IntelPipeline:
             desk: Any = self.news if provider.kind == "NEWS" else self.claims
             counts = desk.ingest(items, started)
             result = {"created": [None] * counts["created"], "updated": [None] * counts.get("revised", 0), "rejected": counts.get("rejected", 0)}
+        covers = started - datetime.timedelta(days=provider.covers_days)  # some sources only know after reading how far it reached
         self.store.record_run(provider.id, started, "OK", result, records, covers, tolerance=provider.tolerance)
         alerts: List[Dict[str, Any]] = []
         if provider.kind == "EVENTS":

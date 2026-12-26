@@ -3,8 +3,8 @@
 What each source covers, what it needs and how it was checked. The Sources panel shows the current state of each one.
 
 **How they were checked.** The adapters were built from the public documentation and are tested with hand-written answers in
-`tests/test_intel_providers.py`. USGS, EONET and GDELT were also read live on 26 December 2026. The other hosts could not be reached from the
-environment they were built in, so **a reading from the live service is still outstanding** for them. If a source changes its format, the
+`tests/test_intel_providers.py`. USGS, EONET and GDELT were also read live on 26 December 2026. The two GDACS requests were tried live on a
+Windows computer on the same day, with every record readable. The other hosts could not be reached from the environment they were built in, so **a reading from the live service is still outstanding** for them. If a source changes its format, the
 panel shows an error rather than an empty result.
 
 ## Events
@@ -13,7 +13,7 @@ panel shows an error rather than an empty result.
 |---|---|---|---|---|---|---|
 | [USGS](https://earthquake.usgs.gov/earthquakes/feed/) | Geological | Magnitude 4.5 and above, worldwide | Free, US public domain | 10 min | A | verified |
 | [NASA EONET v3](https://eonet.gsfc.nasa.gov/docs/v3) | Fires, storms, volcanoes | Curated, not complete, listed about 5 days late | Free | 30 min | A | verified |
-| [GDACS](https://www.gdacs.org/) | Disasters | Worldwide, automatic, first alerts are often revised | Free with attribution | 20 min | A | not verified |
+| [GDACS](https://www.gdacs.org/) | Disasters | Worldwide, automatic, first alerts are often revised. Two lists are read: the [100 most recent alerts of the last 4 days](https://www.gdacs.org/documents/2025/GDACS_MHEWS_guide.pdf) and the search list. If the first is full, only the time it reaches back to counts as covered | Free with attribution | 20 min | A | requests verified |
 | [US National Weather Service](https://www.weather.gov/documentation/services-web-api) | Weather | United States only, severe and extreme alerts | Free, needs a User-Agent | 10 min | A | not verified |
 | [GDELT 2.0](https://www.gdeltproject.org/data.html) | Conflict, unrest, politics | Read by software from world news. Places and types are often wrong | Free with a citation and link | 15 min | C | verified |
 | [IODA](https://ioda.inetintel.cc.gatech.edu/) | Internet | Country-wide drops only. Brief drops of one signal stay unconfirmed, see [methodology](METHODOLOGY.md#internet-outages) | Free for research with attribution | 15 min | A | not verified |

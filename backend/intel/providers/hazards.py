@@ -6,7 +6,7 @@ import datetime
 from typing import Any, Dict, List, Optional
 
 from backend.intel.geography import geography
-from backend.intel.model import Evidence, IntelEvent, parse_time
+from backend.intel.model import Evidence, IntelEvent, parse_time, utcnow
 from backend.intel.providers.base import Provider
 
 
@@ -117,22 +117,48 @@ GDACS_TYPES = {
 }
 
 
+def _gdacs_id(feature: Dict[str, Any]) -> tuple:
+    props = feature.get("properties") or {}
+    return props.get("eventtype"), str(props.get("eventid"))
+
+
 class Gdacs(Provider):
     id = "gdacs"
     name = "GDACS disaster alerts"
     categories = ("GEOLOGICAL", "WEATHER", "ENVIRONMENT")
     reliability = "A"
     interval_minutes = 20
-    covers_days = 4
+    covers_days = LISTED_DAYS = 4.0
     global_coverage = True
-    coverage = "Worldwide alerts scored by expected humanitarian impact. Automatic, so first alerts are often revised."
+    coverage = ("Worldwide alerts scored by expected humanitarian impact: the 100 most recent of the last 4 days, plus the site's search list, which "
+                "holds more hazard types. On busy days minor alerts can be missing. Automatic, so first alerts are often revised.")
     licence = "Free use with attribution to GDACS (EC and UN)"
     homepage = "https://www.gdacs.org/"
-    url = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/MAP"
+    base = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/"
+    recent_url = base + "EVENTS4APP"
+    search_url = base + "SEARCH?eventlist=EQ;TC;FL;VO;WF;DR"
+    FULL = 100  # the documented most that one answer holds
 
     def fetch(self) -> List[Any]:
-        # The list has several features per event (point, track, affected area). The points carry the facts.
-        return [f for f in self.get_json(self.url, timeout=45.0)["features"] if (f.get("geometry") or {}).get("type") == "Point"]
+        """Reads two lists. The recent one knows what is still going on, but many small fires can push other hazards out of it.
+
+        The search list brings those back. Where both have an event, the recent list counts.
+        """
+        recent, search = self._points(self.recent_url), self._points(self.search_url)
+        self.covers_days = self._reach(recent)
+        known = {_gdacs_id(f) for f in recent}
+        return recent + [f for f in search if _gdacs_id(f) not in known]
+
+    def _points(self, url: str) -> List[Any]:
+        # An event can have several features (point, track, affected area). The points carry the facts.
+        return [f for f in self.get_json(url, timeout=45.0)["features"] if (f.get("geometry") or {}).get("type") == "Point"]
+
+    def _reach(self, recent: List[Any]) -> float:
+        """A full list is sorted by end date and cut off, so it is only complete back to the oldest end date in it."""
+        if len(recent) < self.FULL:
+            return self.LISTED_DAYS
+        ends = [end for f in recent if (end := parse_time((f.get("properties") or {}).get("todate")))]
+        return min(self.LISTED_DAYS, max(0.0, (utcnow() - min(ends)).total_seconds() / 86400)) if ends else 0.0
 
     def parse(self, record: Dict[str, Any], now: datetime.datetime) -> Optional[IntelEvent]:
         props = record["properties"]

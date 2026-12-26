@@ -175,6 +175,9 @@ def test_graph_node_belongs_to_its_workspace(client, ws):
 
 
 def test_layers_show_each_asset_once_and_label_samples(client):
+    with db.get_connection() as conn:  # other files store live vessels in the shared database
+        for table in ("geo_latest", "geo_tracks"):
+            conn.execute(f"DELETE FROM {table} WHERE layer_type = 'VESSEL';")
     client.post("/api/v1/sweeps/run")
     client.post("/api/v1/sweeps/run")
     features = [f["properties"] for f in client.get("/api/v1/geospatial/layers?layers=VESSEL").json()["features"]]

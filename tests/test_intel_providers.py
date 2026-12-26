@@ -73,6 +73,48 @@ def test_gdacs():
     assert parse(Gdacs(), gdacs("EQ")).evidence[0].lineage == UsgsEarthquakes().parse(quake(), NOW).evidence[0].lineage
 
 
+def gdacs_list(count, kind="WF", first=0, hours_apart=1.0, **extra):
+    now = utcnow().replace(tzinfo=None, microsecond=0)
+    found = [gdacs(kind, "Green") for _ in range(count)]
+    for i, f in enumerate(found):
+        f["properties"].update(eventid=first + i, todate=(now - datetime.timedelta(hours=i * hours_apart)).isoformat(), **extra)
+    return found
+
+
+def read_gdacs(monkeypatch, recent, search):
+    provider, asked = Gdacs(), []
+    monkeypatch.setattr(provider, "get_json", lambda url, **k: asked.append(url) or {"features": recent if "EVENTS4APP" in url else search})
+    return provider, asked, provider.collect(utcnow())[0]
+
+
+def test_gdacs_reads_both_lists_and_the_recent_one_counts(monkeypatch):
+    """MAP without a type answers HTTP 400 "Eventtype is required.", so the requests are fixed here."""
+    ongoing = gdacs_list(2, "DR")
+    outline = {"type": "Feature", "geometry": {"type": "Polygon", "coordinates": []}, "properties": {}}
+    search = gdacs_list(3, "DR", iscurrent="false") + gdacs_list(1, "VO", iscurrent="false") + [outline]
+    provider, asked, events = read_gdacs(monkeypatch, ongoing, search)
+    assert asked == ["https://www.gdacs.org/gdacsapi/api/events/geteventlist/EVENTS4APP",
+                     "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?eventlist=EQ;TC;FL;VO;WF;DR"]
+    assert {e.native_id: e.status for e in events} == {"DR-0": "ONGOING", "DR-1": "ONGOING", "DR-2": "ENDED", "VO-0": "ENDED"}
+    assert provider.covers_days == 4
+
+
+def test_a_full_gdacs_list_claims_no_more_than_it_covers(monkeypatch):
+    assert read_gdacs(monkeypatch, gdacs_list(99, hours_apart=0.5), [])[0].covers_days == 4
+    provider, _, events = read_gdacs(monkeypatch, gdacs_list(100, hours_apart=0.5), gdacs_list(1, "TC"))
+    assert provider.covers_days == pytest.approx(99 * 0.5 / 24, abs=0.01) and len(events) == 101
+
+
+def test_the_pipeline_records_the_reach_known_after_reading(tmp_path, monkeypatch):
+    database = DatabaseManager(tmp_path / "g.db")
+    pipeline = IntelPipeline(database, IntelStore(database))
+    monkeypatch.setattr(IntelPipeline, "state", lambda self, provider: "READY")
+    monkeypatch.setattr(pipeline.providers["gdacs"], "get_json", lambda url, **k: {"features": gdacs_list(100, hours_apart=0.24)})
+    assert pipeline.run("gdacs", force=True)["status"] == "OK"
+    reach = utcnow() - parse_time(pipeline.store.provider_history()["gdacs"]["covers_from"])
+    assert reach.total_seconds() / 3600 == pytest.approx(99 * 0.24, abs=0.1)
+
+
 def test_weather_alert_has_an_area_and_no_point():
     ring = [[-90, 30], [-89, 30], [-89, 31], [-90, 31], [-90, 30]]
     event = parse(UsWeatherAlerts(), {"geometry": {"type": "Polygon", "coordinates": [ring]}, "properties": {

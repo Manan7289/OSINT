@@ -1,0 +1,2 @@
+# These files are checked against recorded hashes, so git must not change their line endings
+frontend/assets/vendor/** -text
