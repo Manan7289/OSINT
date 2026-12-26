@@ -283,5 +283,6 @@ class IodaOutages(Provider):
             status="ONGOING" if ongoing else "ENDED", country=code, precision="COUNTRY", region_wide=True, lat=region.label[1], lon=region.label[0],
             severity=severity, severity_basis=f"IODA score {score:,.0f}: size of the drop times its duration, on a logarithmic scale",
             measures={"score": score, "duration_minutes": duration // 60, "signal": source}, url=f"https://ioda.inetintel.cc.gatech.edu/country/{code}",
+            # Reach and grade are set by outages.judge() when the event is read
             evidence=[Evidence(f"IODA ({source})", f"ioda-{source}", "A", f"https://ioda.inetintel.cc.gatech.edu/country/{code}", "", start)],
         )

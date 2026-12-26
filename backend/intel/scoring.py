@@ -105,6 +105,23 @@ def merge_reports(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return merged
 
 
+def _brief(event: Dict[str, Any]) -> bool:
+    return (event.get("signals") or {}).get("rule") == "BRIEF"
+
+
+def contributions(events: List[Dict[str, Any]], fresh: List[Dict[str, Any]]) -> List[float]:
+    """Decayed severities. Drops of one outage signal repeat a measurement, so only the strongest counts."""
+    values, repeated = [], {}
+    for event, state in zip(events, fresh):
+        signals = event.get("signals") or {}
+        value = signals.get("weight", event["severity"]) * state["decay"]
+        if signals.get("repeats"):
+            repeated[signals["repeats"]] = max(repeated.get(signals["repeats"], 0.0), value)
+        else:
+            values.append(value)
+    return values + list(repeated.values())
+
+
 def shading_rule(events: List[Dict[str, Any]], level: str) -> Dict[str, Any]:
     """Decides whether a whole region may be coloured, and says why.
 
@@ -112,7 +129,8 @@ def shading_rule(events: List[Dict[str, Any]], level: str) -> Dict[str, Any]:
     """
     wide = [e for e in events if e["precision"] == ("COUNTRY" if level == "country" else "ADMIN1") and e.get("region_wide")]
     if wide:
-        return {"shading": "REGION", "reason": "A source documents this for the whole region."}
+        main = max(wide, key=lambda e: e.get("severity", 0))
+        return {"shading": "REGION", "reason": (main.get("signals") or {}).get("text") or "A source documents this for the whole region."}
     points = [(e["lat"], e["lon"]) for e in events if e["precision"] in POINT_PRECISIONS and e["lat"] is not None]
     places = separate_places(points)
     if level == "country":
@@ -120,6 +138,9 @@ def shading_rule(events: List[Dict[str, Any]], level: str) -> Dict[str, Any]:
         places = max(places, len({e["admin1"] for e in events if e.get("admin1")}))
     if len(events) >= MIN_EVENTS[level] and places >= MIN_PLACES[level]:
         return {"shading": "REGION", "reason": f"{len(events)} events in {places} separate places."}
+    if events and all(_brief(e) for e in events):
+        return {"shading": "LOCAL", "reason": events[0]["signals"]["text"] if len(events) == 1 else
+                f"{len(events)} brief drops, each in a single IODA signal that no other signal confirms. Repeated drops of one signal count once."}
     return {"shading": "LOCAL", "reason": f"{len(events)} event{'s' if len(events) != 1 else ''} in {places or 'no exactly known'} "
                                           f"place{'s' if places != 1 else ''}: too few to colour the region."}
 
@@ -135,12 +156,14 @@ def summarise(events: List[Dict[str, Any]], level: str, at: datetime.datetime, h
         fresh = [freshness(e, at, half_life) for e in items]
         newest = min(fresh, key=lambda f: f["age_hours"])
         sources: Set[str] = {s["lineage"] for e in items for s in e["evidence"] if s["stance"] == "SUPPORTS"}
-        best = sorted((e["confidence"]["score"] for e in items), reverse=True)
+        # Brief drops do not hide how well a real outage is evidenced
+        best = sorted((e["confidence"]["score"] for e in [i for i in items if not _brief(i)] or items), reverse=True)
         typical = best[len(best) // 2]
         rows.append({
             "category": category,
-            "activity": activity(e["severity"] * f["decay"] for e, f in zip(items, fresh)),
+            "activity": activity(contributions(items, fresh)),
             "events": len(items),
+            "placed_events": sum(e["precision"] in (*POINT_PRECISIONS, "AREA") for e in items),
             "max_severity": max(e["severity"] for e in items),
             "violent_events": sum(e["violence"] == "REPORTED" for e in items),
             "peaceful_events": sum(e["violence"] == "NONE_REPORTED" for e in items),

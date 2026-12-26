@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import uuid
+from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence
 
 from backend.core.database import DatabaseManager, NotFoundError
@@ -50,7 +51,11 @@ def evaluate_watchlists(database: DatabaseManager, store: IntelStore, event_ids:
     wanted = set(event_ids)
     # A first reading brings weeks of history. Only what became known lately is news.
     recent = to_iso(utcnow() - datetime.timedelta(hours=48))
-    events = [e for e in store.events(hours=24 * 7) if e["event_id"] in wanted and max(e["known_at"], e.get("updated_at") or "") >= recent
+    stored = store.events(hours=24 * 7)
+    reports: Dict[str, List[str]] = defaultdict(list)
+    for e in stored:
+        reports[e["correlation_id"]].append(e["event_id"])
+    events = [e for e in stored if e["event_id"] in wanted and max(e["known_at"], e.get("updated_at") or "") >= recent
               and (not backlog or e["event_time"] >= recent)]
     alerts = []
     with database.get_connection() as conn:
@@ -59,8 +64,9 @@ def evaluate_watchlists(database: DatabaseManager, store: IntelStore, event_ids:
                 if not matches(watchlist, event):
                     continue
                 known = conn.execute(
-                    "SELECT 1 FROM intel_notifications n JOIN intel_events e ON e.event_id = n.event_id WHERE n.watchlist_id = ? AND e.correlation_id = ?;",
-                    (watchlist["watchlist_id"], event["correlation_id"])).fetchone()
+                    "SELECT 1 FROM intel_notifications n JOIN intel_events e ON e.event_id = n.event_id WHERE n.watchlist_id = ? "
+                    "AND (e.correlation_id = ? OR e.event_id IN (SELECT value FROM json_each(?)));",
+                    (watchlist["watchlist_id"], event["correlation_id"], json.dumps(reports[event["correlation_id"]]))).fetchone()
                 if known:
                     continue
                 conn.execute("INSERT OR IGNORE INTO intel_notifications (watchlist_id, event_id, created_at) VALUES (?, ?, ?);",

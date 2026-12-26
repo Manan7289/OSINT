@@ -16,7 +16,7 @@ panel shows an error rather than an empty result.
 | [GDACS](https://www.gdacs.org/) | Disasters | Worldwide, automatic, first alerts are often revised | Free with attribution | 20 min | A | not verified |
 | [US National Weather Service](https://www.weather.gov/documentation/services-web-api) | Weather | United States only, severe and extreme alerts | Free, needs a User-Agent | 10 min | A | not verified |
 | [GDELT 2.0](https://www.gdeltproject.org/data.html) | Conflict, unrest, politics | Read by software from world news. Places and types are often wrong | Free with a citation and link | 15 min | C | verified |
-| [IODA](https://ioda.inetintel.cc.gatech.edu/) | Internet | Country-wide drops only | Free for research with attribution | 15 min | A | not verified |
+| [IODA](https://ioda.inetintel.cc.gatech.edu/) | Internet | Country-wide drops only. Brief drops of one signal stay unconfirmed, see [methodology](METHODOLOGY.md#internet-outages) | Free for research with attribution | 15 min | A | not verified |
 | [WHO outbreak news](https://www.who.int/emergencies/disease-outbreak-news) | Health | Only outbreaks with a WHO notice | Free, non-commercial, with attribution | 6 h | A | not verified |
 | [ReliefWeb](https://apidoc.reliefweb.int/) | Humanitarian | Disasters with a page by OCHA's editors, per country | **Approved application name** | 60 min | A | not verified |
 | [ACLED](https://acleddata.com/api-documentation/getting-started) | Conflict, unrest | Coded by researchers, weekly | **Account**, commercial use needs a licence | 12 h | B | not verified |

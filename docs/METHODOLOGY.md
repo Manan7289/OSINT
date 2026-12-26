@@ -26,8 +26,9 @@ low. The number ranks evidence. It is not the probability that the event happene
 **Severity** goes from 0 to 1. Each adapter documents its rule and stores it with the event (`severity_basis`), for example magnitude and
 depth, the alert level of GDACS, or the size of the drop in connectivity.
 
-**Precision** is taken over from the source and never improved. Only `EXACT` and `CITY` are drawn as a point. An event that is only known
-to be somewhere in a country appears in the lists and in the country, but not as a marker.
+**Precision** is taken over from the source and never improved. Only `EXACT`, `CITY` and the centre of an
+`AREA` are drawn as a marker. An event that is only known to be somewhere in a country appears in the lists, in the inspector and as a faint
+badge at the name of the country.
 
 **Peaceful and violent** protest are separate values. A demonstration without a report of violence is never counted as violent. "Not
 stated" stays "not stated".
@@ -45,12 +46,32 @@ to three it is ageing, after that outdated. Outdated areas are drawn in grey. An
 
 An area is filled only when the reports support it:
 
-- a source documents the event for the whole area, such as an outage measured for a country, or
+- a source documents the event for the whole area, such as a confirmed internet outage (next section), or
 - there are enough events in enough separate places: 3 events in 3 places more than 60 km apart for a country, 2 in 2 for a state.
 
 Otherwise the events are shown as points and the inspector says why the area has no fill. One incident never colours a country.
 
 The most active category fills the area and the second outlines it on the inside. Further ones appear as badges at the name.
+
+### Internet outages
+
+IODA measures each country with separate signals: routing (BGP), active probing and a network telescope, for some countries also Google's
+traffic figures. They are not equally steady. According to IODA's authors the telescope varies most and is disturbed by erratic and spoofed
+traffic. It therefore only raises an alert below 25 % of its usual level, active probing already below 80 %. An outage seen in several signals
+is much more likely to be genuine ([Padmanabhan et al. 2023](https://cseweb.ucsd.edu/~snoeren/papers/shutdown-sigcomm23.pdf),
+[IODA 2024](https://blog.apnic.net/2024/09/11/ioda-internet-outage-detection-and-analysis/)). From this follows (`backend/intel/outages.py`):
+
+| Case | Fills the country | Grade |
+|---|---|---|
+| Different signals drop at the same time (within 10 minutes, one round of probing) | yes, as one event with several sources | B each, A if long |
+| Routing or probing alone, 60 minutes or longer | yes | A |
+| Telescope, Google traffic or another signal alone, 180 minutes or longer | yes | B |
+| Any single signal for a shorter time | no | C |
+
+Repeated drops of one signal in a country count once, with the strongest. Agreeing signals each add their severity. The rule is applied when
+events are read, so it also holds for events stored earlier and for a replay. **The 60 and 180 minutes are our own choice**; we found no
+shortest duration published by IODA. IODA's authors also discard drops that appear in unrelated countries at once, because the fault then
+lies with the measurement. LocalOSINT does not check that yet.
 
 **No data is not calm.** Each source keeps a record of the stretches of time it was read without a gap. If no working source covers a category for the period, the interface says that nothing can be said. A trend is
 only given if the same sources covered both periods and none of them lists events with a long delay (EONET, ACLED), and a change must exceed two standard deviations of the counts (`2√(a+b)`).

@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from backend.core.database import DatabaseManager, NotFoundError, db
 from backend.core.spatiotemporal import haversine_distance_km
+from backend.intel import outages
 from backend.intel.geography import geography
 from backend.intel.model import POINT_PRECISIONS, Evidence, IntelEvent, parse_time, payload_hash, to_iso, utcnow
 from backend.intel.scoring import confidence
@@ -285,6 +286,12 @@ class IntelStore:
             if at is not None and event.get("status") == "ENDED" and (event.get("ends_at") or "") > stamp:
                 event["status"], event["ends_at"] = "ONGOING", None
             result.append(event)
+        if event_id and any(e["provider"] == outages.PROVIDER for e in result):
+            # What one signal is worth depends on the country's other signals
+            around = self.events(at=at, hours=hours, providers=[outages.PROVIDER], region=result[0]["country"])
+            result = [e for e in around if e["event_id"] == event_id] or result
+        else:
+            outages.judge(result, moment)
         return result
 
     def revisions(self, event_id: str) -> List[Dict[str, Any]]:

@@ -440,3 +440,62 @@ def test_a_backfill_is_no_rise_and_a_late_source_has_no_trend(data):
     data.store.ingest([event("late", place="Delhi", provider="acled", ago=20)], NOW)
     late = row(data.regions(None, 168), "IN", "UNREST")["trend"]
     assert late["direction"] == "UNKNOWN" and "later" in late["reason"]
+
+
+# --- Internet outages ----------------------------------------------------------------------
+
+
+def outage(signal, ago, minutes, country="DE", severity=0.4):
+    """As the IODA adapter stores it: grade A and documented for the whole country."""
+    when, region = NOW - ago * HOUR, geography.countries[country]
+    end = when + datetime.timedelta(minutes=minutes)
+    return IntelEvent(
+        provider="ioda", native_id=f"{country}-{int(when.timestamp())}-{signal}", category="CONNECTIVITY", event_type="OUTAGE", title=f"Internet outage signal: {region.name}",
+        event_time=when, published_at=when, ends_at=end, status="ENDED", country=country, precision="COUNTRY", region_wide=True, lat=region.label[1], lon=region.label[0],
+        severity=severity, severity_basis="test", measures={"signal": signal, "duration_minutes": minutes}, evidence=[Evidence(f"IODA ({signal})", f"ioda-{signal}", "A", "https://ioda.example/DE", "", when)])
+
+
+def test_brief_drops_of_one_signal_neither_shade_a_country_nor_add_up(data):
+    data.store.ingest([outage("merit-nt", 5, 19)], NOW)
+    single = row(data.regions(None, 168), "DE", "CONNECTIVITY")
+    assert (single["shading"], single["confidence"], single["events"]) == ("LOCAL", "LOW", 1) and "no other signal" in single["reason"]
+    data.store.ingest([outage("merit-nt", 6 + 10 * i, 32) for i in range(11)], NOW)
+    many = row(data.regions(None, 168), "DE", "CONNECTIVITY")
+    assert (many["shading"], many["confidence"], many["events"]) == ("LOCAL", "LOW", 12)
+    assert many["activity"] == single["activity"] < 0.25
+    assert not any(e["region_wide"] for e in data.store.events())
+
+
+@pytest.mark.parametrize("signal,minutes,confidence_level", [("bgp", 60, "HIGH"), ("ping-slash24", 240, "HIGH"), ("merit-nt", 180, "MEDIUM")])
+def test_a_sustained_outage_shades_the_country(data, signal, minutes, confidence_level):
+    data.store.ingest([outage(signal, 10, minutes), *(outage("ucsd-nt", 30 + 5 * i, 20) for i in range(4))], NOW)
+    found = row(data.regions(None, 168), "DE", "CONNECTIVITY")
+    assert (found["shading"], found["confidence"]) == ("REGION", confidence_level) and "was down for" in found["reason"]
+
+
+def test_signals_that_agree_become_one_well_evidenced_outage(data):
+    data.store.ingest([outage("bgp", 10, 25, severity=0.7), outage("ping-slash24", 9.9, 30, severity=0.7)], NOW)
+    found = row(data.regions(None, 168), "DE", "CONNECTIVITY")
+    assert (found["shading"], found["confidence"], found["events"], found["independent_sources"]) == ("REGION", "HIGH", 1, 2)
+    single = data.event(data.store.events()[0]["event_id"])
+    assert single["signals"]["rule"] == "AGREED" and len(single["reports"]) == 2 and single["confidence"]["independent_sources"] == 2
+    # Two telescopes are one kind of signal, and drops hours apart do not confirm each other
+    data.store.ingest([outage("merit-nt", 10, 25, "FR"), outage("ucsd-nt", 10, 25, "FR"), outage("bgp", 30, 25, "IT"), outage("ping-slash24", 20, 25, "IT")], NOW)
+    view = data.regions(None, 168)
+    assert {row(view, c, "CONNECTIVITY")["shading"] for c in ("FR", "IT")} == {"LOCAL"}
+
+
+def test_an_outage_is_judged_by_what_was_known_then(data):
+    data.store.ingest([outage("bgp", 10, 180)], NOW)
+    assert data.store.events(at=NOW - 9.5 * HOUR)[0]["signals"]["rule"] == "BRIEF"
+    assert data.store.events(at=NOW - 8 * HOUR)[0]["signals"]["rule"] == "SUSTAINED"
+
+
+def test_agreeing_signals_alert_once(data):
+    personal.save_watchlist(data.store.db, "Net", {"categories": ["CONNECTIVITY"], "min_confidence": "MEDIUM"})
+    first = data.store.ingest([outage("bgp", 2, 25)], utcnow())["created"]
+    assert personal.evaluate_watchlists(data.store.db, data.store, first) == []
+    second = data.store.ingest([outage("ping-slash24", 2, 25)], utcnow())["created"]
+    assert len(personal.evaluate_watchlists(data.store.db, data.store, second)) == 1
+    third = data.store.ingest([outage("merit-nt", 2, 25)], utcnow())["created"]
+    assert personal.evaluate_watchlists(data.store.db, data.store, third) == []
