@@ -25,7 +25,7 @@ export async function refresh() {
     data.regions = new Map(areas.regions.map(r => [r.id, r]));
     data.coverage = areas.coverage;
     data.summary = { state: areas.state, newest: areas.newest_data, working: areas.sources_working, total: areas.sources_total, at: areas.at, unplaced: areas.unplaced };
-    data.events = events.events; data.eventTotal = events.total;
+    data.events = events.events; data.eventTotal = events.total; data.leads = events.leads;
     data.chokepoints = passages.chokepoints;
     data.admin1 = new Map(); waiting = new Set(); data.shownAt = at; data.loadedAt = new Date().toISOString(); data.error = null;
     announce('regions', 'events', 'coverage', 'chokepoints', 'summary');

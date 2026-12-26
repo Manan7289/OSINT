@@ -139,7 +139,8 @@ def briefing_pdf(data: Dict[str, Any]) -> bytes:
         sections.append({"heading": "Corroborated news", "text": [f"{s['title']} ({s['independent_sources']} independent sources, {s['article_count']} articles). {s['articles'][0]['url']}" for s in data["stories"]]})
     if data["gaps"]:
         sections.append({"heading": "What this briefing cannot see", "text": [f"{g['category']}: {g['note']}" for g in data["gaps"]]})
-    sections.append({"heading": "Method", "text": [data["method"]]})
+    left_out = [f"{data['leads']} machine-read reports were left out, because no headline and no other source supports them."] if data["leads"] else []
+    sections.append({"heading": "Method", "text": [data["method"], *left_out]})
     scope = ", ".join(data["regions"]) or "Worldwide"
     return pdf(data["title"], f"{scope}  |  {_when(data['from'])} to {_when(data['at'])}", sections, data["state"])
 

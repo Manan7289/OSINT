@@ -35,6 +35,38 @@ stated" stays "not stated".
 
 **The same event from two providers** is joined if category, type, time and place agree within fixed limits.
 
+### Machine-read reports
+
+GDELT's software reads world news and gives every sentence an event type. It often errs: a car crash becomes "fighting", a tested missile an
+attack. The number of outlets does not help, because they carry the same story. So a GDELT report counts as an event only if
+(`backend/intel/leads.py`)
+
+- the address of an article behind it **names such an event**. Most news addresses contain the headline. Word lists in English, with some
+  Spanish, Portuguese, French, German and Italian, look for example for an air strike, or for a weapon or armed group together with an attack.
+  Words for courts, crime, accidents, tests, anniversaries, sport or film rule it out, and
+- that address does not name **only other countries**, by name, people, armed group or large town, or
+- **another source** reports the same event, or you added evidence of your own.
+
+Everything else is an **unconfirmed lead**. It stays stored but is on no map and in no area, trend, alert, briefing or export. The Events panel
+and the inspector say how many were left out, list them, and give the reason for each. The rule is applied when events are read, so it also
+holds for events stored earlier and for a replay. Alerts that such reports had sent are no longer listed.
+
+Measured on all GDELT files of 72 hours up to 26 December 2026, 13:00 UTC:
+
+| Category | Reports | Counted | No fitting headline | Other country |
+|---|---|---|---|---|
+| Armed conflict | 1,467 | 211 | 1,212 | 44 |
+| Unrest | 218 | 44 | 170 | 4 |
+| Politics | 216 | 21 | 194 | 1 |
+
+We then read samples by hand. Of 70 random conflict reports that count, 53 describe recent armed violence in the right country and near the
+named place, 7 describe it in the wrong place, and 10 are wrong or doubtful, such as a court case or an old story. Before the rule, about 17 of
+95 reports with a known headline were armed conflict. Of 72 reports that were left out, taken from files that were not used to write the rule,
+2 were clearly real: attacks by settlers near Hebron, and a border closed after clashes between Sudan and Ethiopia. This is one reader's
+judgement of three days of news, not a benchmark.
+
+GDELT's own files also contain damaged place names, such as "Copenhagen, Køavn*, Denmark". The damaged part is left out.
+
 ## Freshness
 
 `decay = 0.5 ^ (age / half-life)`. The half-lives per category can be changed in the settings. Up to one half-life an event is fresh, up
@@ -148,7 +180,8 @@ loaded if the source gives none. Your own entries count from the moment you reco
 
 - The world is seen through its sources. Countries with many reporters show more events than countries with few. Compare an area with its own
   past rather than with other areas.
-- Machine-read events (GDELT) contain wrong places, wrong types and old news. They are graded C and need several articles. GDELT does not
+- Machine-read events (GDELT) can still have a wrong place, a wrong type or old news behind them, even after the check of the headline. Real events
+  whose address holds no headline, or one in a language without a word list, are left out. They are graded C and need several articles. GDELT does not
   separate copies from own reporting, so all its articles count as one source and its events stay at low confidence until another
   source confirms them.
 - Severities of different categories are not comparable in a strict sense.

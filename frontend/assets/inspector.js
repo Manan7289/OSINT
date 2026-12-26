@@ -86,7 +86,7 @@ function mark(view) {
   else if (view.type === 'overview') globeMap.select();
 }
 
-const VIEWS = { overview, region, event, events: eventList, asset, entity: caseEntity, passage, compare };
+const VIEWS = { overview, region, event, events: eventList, leads, asset, entity: caseEntity, passage, compare };
 
 /* ---------------------------------------------------------------- overview */
 
@@ -134,7 +134,7 @@ async function region(view, stay) {
     ${r.sources.length > 0 && section('Evidence', html`<table class="table"><thead><tr><th>Original source</th><th>Grade</th><th>Reports</th></tr></thead><tbody>${r.sources.map(s => html`<tr><td>${s.name}</td><td><abbr title="${data.reliability?.[s.reliability] || ''}">${s.reliability}</abbr></td><td>${s.reports}</td></tr>`)}</tbody></table>
       <p class="quiet">Copies of the same agency text count as one source. Places: ${Object.entries(r.precision).map(([k, n]) => `${n} ${PRECISION[k].toLowerCase()}`).join('; ')}.</p>`, { open: false })}
     ${r.children?.length > 0 && section('States and provinces', html`<ul class="rows">${r.children.map(c => html`<li><button type="button" class="row" data-act="region" data-id="${c.id}"><span class="row-main"><span class="row-title">${c.name}</span></span><span class="chips">${c.categories.slice(0, 5).map(x => chip(x.category))}</span></button></li>`)}</ul>`, { open: false })}
-    ${section('Coverage', html`${missing.length ? html`<ul class="rows gaps">${missing.map(([c, v]) => html`<li>${chip(c)}<div><strong>${labelOf(c)}</strong><div class="quiet">${v.note}</div></div></li>`)}</ul>` : html`<p>Every category had at least one working source in this period.</p>`}<p class="quiet">Categories that depend on news reports can miss events. An empty category is not proof of calm.</p>`, { open: missing.length > 0 })}`,
+    ${section('Coverage', html`${missing.length ? html`<ul class="rows gaps">${missing.map(([c, v]) => html`<li>${chip(c)}<div><strong>${labelOf(c)}</strong><div class="quiet">${v.note}</div></div></li>`)}</ul>` : html`<p>Every category had at least one working source in this period.</p>`}<p class="quiet">Categories that depend on news reports can miss events. An empty category is not proof of calm.</p>${r.leads > 0 && html`<p>${plural(r.leads, 'machine-read report')} about this area left out as unconfirmed. ${button('leads', 'Look at them', { id: r.id })}</p>`}`, { open: missing.length > 0 })}`,
   html`${button('watch-region', 'Watch', { id: r.id })}${button('compare', 'Compare', { id: r.id })}${button('note', 'Add note', { id: r.id })}<a class="button" href="${intel(`/regions/${encodeURIComponent(r.id)}/report`, { hours: state.hours, format: 'pdf' })}" download>PDF</a>`);
 }
 
@@ -161,10 +161,11 @@ async function event(view, stay) {
   const list = items => html`<ul class="plain evidence">${items.map(x => html`<li>${link(x.url, x.title || x.source_name)}<div class="quiet">${x.source_name}, grade <abbr title="${data.reliability?.[x.reliability] || ''}">${x.reliability}</abbr>${x.published_at ? `, ${when(x.published_at)}` : ''}. Original source: ${x.lineage}</div></li>`)}</ul>`;
   show(view, e.title, html`${chip(e.category, false)} ${labelOf(e.category)}, ${words(e.event_type).toLowerCase()}. ${stateMark(e.state)}`, html`
     ${e.summary && html`<p>${e.summary}</p>`}${e.breaking && html`<div class="notice">${LAYER_WORDS[e.breaking]}</div>`}
+    ${e.lead && html`<div class="notice"><strong>Unconfirmed lead, not counted as an event.</strong><p>${e.check.text}</p><p>It is on no map, in no area, alert or briefing. It counts as soon as a fitting article or another source is found, or when you add evidence.</p></div>`}
     <dl class="facts">${fact('Time', html`${when(e.event_time)} <span class="quiet">${ago(e.event_time, now())}</span>`)}${fact('Status', e.status === 'ONGOING' ? 'Ongoing' : words(e.status))}
       ${fact('Severity', html`${severityWord(e.severity)} <span class="quiet">${e.severity.toFixed(2)} of 1. ${e.severity_basis}</span>`)}${VIOLENCE[e.violence] && fact('Character', VIOLENCE[e.violence])}
       ${fact('Confidence', html`${confidenceMark(c.level)} <span class="quiet">${plural(c.independent_sources, 'independent source')}${c.contradicting_sources ? `, ${c.contradicting_sources} against` : ''}. Score ${c.score.toFixed(2)}, which ranks evidence and is not a probability.</span>`)}
-      ${e.signals && fact('Signals', e.signals.text)}${fact('Freshness', html`${words(e.freshness.level)}`)}${fact('Place', html`${[e.place, ...Object.values(e.region_names || {}).reverse()].filter((v, i, a) => v && a.indexOf(v) === i).join(', ') || 'Not known'} <span class="quiet">${PRECISION[e.precision]}${placed ? `. ${position(e.lat, e.lon)}` : ''}</span>`)}
+      ${e.signals && fact('Signals', e.signals.text)}${e.check && !e.lead && fact('Headline check', e.check.text)}${fact('Freshness', html`${words(e.freshness.level)}`)}${fact('Place', html`${[e.place, ...Object.values(e.region_names || {}).reverse()].filter((v, i, a) => v && a.indexOf(v) === i).join(', ') || 'Not known'} <span class="quiet">${PRECISION[e.precision]}${placed ? `. ${position(e.lat, e.lon)}` : ''}</span>`)}
       ${Object.entries(e.measures || {}).map(([k, v]) => fact(words(k), typeof v === 'object' ? JSON.stringify(v) : v))}${webUrl(e.url) && fact('Record', link(e.url, 'Open at the source'))}</dl>
     ${section('Evidence', html`${supports.length > 0 ? list(supports) : html`<p>No evidence is stored.</p>`}${against.length > 0 && html`<h4>Against</h4>${list(against)}`}${context.length > 0 && html`<h4>Background</h4>${list(context)}`}${state.dataset === 'live' && !state.at && button('add-evidence', 'Add evidence', { id: e.event_id })}`)}
     ${e.reports.length > 1 && section('Merged reports', html`<p class="quiet">Several sources described the same event. They are counted once.</p><ul class="plain">${e.reports.map(r => html`<li>${link(r.url, r.title)}<div class="quiet">${r.provider}, ${when(r.event_time)}, ${severityWord(r.severity).toLowerCase()}</div></li>`)}</ul>`)}
@@ -176,6 +177,18 @@ async function event(view, stay) {
 function eventList(view) {
   const events = view.ids.map(id => data.events.find(e => e.event_id === id)).filter(Boolean);
   show(view, plural(events.length, 'event'), 'In one place on the map', html`<ul class="rows">${events.map(eventRow)}</ul>`);
+}
+
+/** Machine-read reports that count nowhere. They can be looked at, so that nothing is hidden. */
+async function leads(view, stay) {
+  if (!stay) loading('Unconfirmed leads');
+  const r = await get('inspector', intel('/leads', { hours: state.hours, region: view.id, limit: view.all ? 5000 : 100 }));
+  if (!r) return;
+  show(view, 'Unconfirmed leads', html`${plural(r.total, 'machine-read report')}${view.id ? ` in ${world.byId.get(view.id)?.name || view.id}` : ''} in the chosen period`, html`
+    <p>GDELT's software reads world news and gives every sentence an event type. It often errs: a car crash becomes fighting, a film review a massacre. A report only counts as an event when the address of an article behind it names such an event and no other country, or when another source confirms it.</p>
+    <p class="quiet">These reports did not pass. They are stored but count nowhere. A few real events are among them.</p>
+    ${r.leads.length ? html`<ul class="rows">${r.leads.map(e => html`<li><button type="button" class="row" data-act="event" data-id="${e.event_id}">${chip(e.category)}<span class="row-main"><span class="row-title">${e.title}</span><span class="quiet">${ago(e.event_time, now())}. ${e.check.rule === 'PLACE' ? 'The articles name another country' : 'No fitting headline'}</span></span></button></li>`)}</ul>` : html`<p>None in this period.</p>`}
+    ${r.total > r.leads.length && !view.all && button('all-events', `Show all ${r.total.toLocaleString('en-GB')}`)}`);
 }
 
 /* ---------------------------------------------------------------- sea passage */
@@ -293,7 +306,7 @@ export function initInspector(tools) {
   notify = tools.notify;
   const go = {
     event: d => open({ type: 'event', id: d.id }), region: d => { open({ type: 'region', id: d.id }); tools.showArea(d.id); }, asset: d => open({ type: 'asset', id: d.id }), entity: d => open({ type: 'entity', id: d.id }), passage: d => open({ type: 'passage', id: d.id }),
-    retry: () => refreshInspector(), 'all-events': () => { current.all = true; refreshInspector(); }, 'all-claims': () => { current.allClaims = true; refreshInspector(); },
+    retry: () => refreshInspector(), leads: d => open({ type: 'leads', id: d.id }), 'all-events': () => { current.all = true; refreshInspector(); }, 'all-claims': () => { current.allClaims = true; refreshInspector(); },
     fly: d => globeMap.flyTo(+d.lat, +d.lon, +d.zoom), compare: d => open({ type: 'compare', id: d.id }), panel: d => tools.openPanel(d.id), sample: () => tools.setDataset('sample'),
     'watch-region': d => tools.watchRegion(d.id), note: d => tools.addNote(d.id, byId('inspector-title').textContent), 'add-evidence': d => tools.addEvidence(d.id), 'claim-region': d => tools.claimRegion(d.id), 'image-tools': () => tools.openImages(),
     promote: async (d, target) => { target.disabled = true; const r = await send('POST', `/api/v1/assets/${encodeURIComponent(d.id)}/promote`, { workspace_id: state.workspace }); notify(r.created ? `${r.label} was added to the case with ${plural(r.claims, 'claim')}.` : 'It was already in the case.'); refreshInspector(); },

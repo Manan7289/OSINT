@@ -146,19 +146,32 @@ class Dataset:
     # ------------------------------------------------------------------ events
 
     def window(self, at: Optional[datetime.datetime], hours: float) -> Tuple[datetime.datetime, List[Dict[str, Any]]]:
-        """Merged events of a period, with freshness. Reused for a minute, because freshness changes slowly."""
+        """Merged events of a period, with freshness."""
+        moment, events, _ = self._read(at, hours)
+        return moment, events
+
+    def _read(self, at: Optional[datetime.datetime], hours: float) -> Tuple[datetime.datetime, List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """The events of a period and, apart from them, the leads. Reused for a minute, because freshness changes slowly."""
         moment = (at or utcnow()).replace(microsecond=0)
         half_lives = self.half_lives()
 
-        def build() -> List[Dict[str, Any]]:
-            events = merge_reports(self.store.events(at=at, hours=hours))
-            for event in events:
+        def build() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            stored = self.store.events(at=at, hours=hours, leads=True)
+            events, leads = merge_reports([e for e in stored if not e.get("lead")]), [e for e in stored if e.get("lead")]
+            for event in events + leads:
                 event["freshness"] = freshness(event, moment, half_lives[event["category"]])
-                event["breaking"] = breaking(event, moment)
-            return events
+                event["breaking"] = "" if event.get("lead") else breaking(event, moment)
+            return events, leads
 
         key = moment if at else moment.replace(second=0)
-        return moment, self.store.cached(("window", key, hours, tuple(half_lives.values())), build)
+        return (moment, *self.store.cached(("window", key, hours, tuple(half_lives.values())), build))
+
+    def leads(self, at: Optional[datetime.datetime], hours: float, limit: int = 500, **filters: Any) -> Dict[str, Any]:
+        """Machine-read reports that nothing supports. They are kept and can be looked at, but count nowhere."""
+        moment, _, leads = self._read(at, hours)
+        chosen = [e for e in leads if self.passes(e, **filters)]
+        return {"leads": [{**brief(e), "check": e["check"]} for e in chosen[:limit]], "total": len(chosen), "by_category": dict(Counter(e["category"] for e in chosen)),
+                "at": to_iso(moment), "hours": hours}
 
     def events(self, at: Optional[datetime.datetime], hours: float, limit: int = 10000, **filters: Any) -> Dict[str, Any]:
         moment, events = self.window(at, hours)
@@ -168,7 +181,8 @@ class Dataset:
             # Keep what matters most now, not just the newest
             chosen = sorted(chosen, key=lambda e: e["severity"] * e["freshness"]["decay"], reverse=True)[:limit]
         chosen.sort(key=lambda e: e["event_time"], reverse=True)
-        return {"events": [brief(e) for e in chosen], "total": total, "at": to_iso(moment), "hours": hours, **self.data_state(at)}
+        held = self.leads(at, hours, 0, **filters)
+        return {"events": [brief(e) for e in chosen], "total": total, "leads": {"total": held["total"], "by_category": held["by_category"]}, "at": to_iso(moment), "hours": hours, **self.data_state(at)}
 
     @staticmethod
     def passes(event: Dict[str, Any], categories: Optional[Sequence[str]] = None, region: Optional[str] = None, min_severity: float = 0.0,
@@ -317,6 +331,7 @@ class Dataset:
             **region.info(), "country_name": geography.countries[country].name, "at": to_iso(moment), "hours": hours,
             "summary": executive_summary(region.name, rows, events, coverage, hours, self.categories()),
             "categories": rows, "coverage": coverage, "events": [{**brief(e), "evidence": e["evidence"]} for e in ordered[:200]], "event_total": len(events),
+            "leads": self.leads(at, hours, 0, region=region_id)["total"],
             "comparison": {"from": earlier_since, "to": to_iso(end), "counts": dict(before), "events": sum(before.values()), "current": dict(current)},
             "timeline": histogram(events, moment, hours), "contradicted": [brief(e) for e in ordered if e["confidence"]["contradicting_sources"]][:20],
             "sources": [{"lineage": k[0], "name": k[1], "reliability": k[2], "reports": n} for k, n in sources.most_common(40)], "independent_sources": len({k[0] for k in sources}),
@@ -354,6 +369,7 @@ class Dataset:
             "by_category": [{"category": c, "label": settings[c]["label"], "events": sum(e["category"] == c for e in new), "coverage": coverage[c]["status"]} for c in EVENT_CATEGORIES],
             "active_regions": [{"id": r["id"], "name": r["name"], "categories": [c for c in r["categories"] if c["activity"]][:3]} for r in overview[:12]],
             "stories": [s for s in stories if s["independent_sources"] >= 2][:10], "gaps": [{"category": settings[c]["label"], "note": coverage[c]["note"]} for c in CATEGORIES if coverage[c]["status"] != "COVERED"],
+            "leads": sum(self.leads(at, hours, 0, region=r)["total"] for r in regions) if regions else self.leads(at, hours, 0)["total"],
             "method": "Assembled by fixed rules from stored records. No text was generated by a language model.", **self.data_state(at),
         }
 

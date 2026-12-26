@@ -37,6 +37,18 @@ export const checks = {
     assert.equal(await page.locator('#inspector [data-act=fly]').count(), 0); assert.equal(await page.evaluate(() => window.globeMap.scene.selected), 'PE');
   },
 
+  async reports_left_out_are_counted_and_can_be_read({ open }) {
+    const lead = { event_id: 'gdelt:x', category: 'CONFLICT', event_type: 'ARMED_CLASH', title: 'Fighting reported: Copenhagen, Denmark', event_time: new Date(Date.now() - 7200000).toISOString(), severity: 0.65, severity_basis: 'Fixed', lat: 55.68, lon: 12.57, precision: 'CITY', country: 'DK', place: 'Copenhagen, Denmark', status: 'ENDED',
+      confidence: { level: 'LOW', score: 0.4, independent_sources: 1, contradicting_sources: 0 }, freshness: { level: 'FRESH', decay: 1, age_hours: 2 }, lead: true, check: { rule: 'KIND', text: 'No article behind this report names armed conflict in its address.' }, evidence: [], reports: [], revisions: [], nearby: [], state: 'LIVE' };
+    const page = await open({ sample: false }), json = body => ({ contentType: 'application/json', body: JSON.stringify(body) });
+    await page.route('**/intel/leads?**', r => r.fulfill(json({ leads: [lead], total: 1, by_category: { CONFLICT: 1 } }))); await page.route('**/intel/events/gdelt*', r => r.fulfill(json(lead)));
+    await page.route('**/intel/events?**', async r => { const answer = await r.fetch(), body = await answer.json(); body.leads = { total: 1, by_category: { CONFLICT: 1 } }; await r.fulfill(json(body)); });
+    await page.click('[data-panel=events]'); await page.click('[data-hours="72"]'); await page.waitForSelector('#event-leads button'); assert.match(await page.textContent('#event-leads'), /1 machine-read report left out/);
+    await page.click('#event-leads button'); await page.click('#inspector-body .row:has-text("Copenhagen")'); await page.waitForSelector('#inspector-body .notice');
+    assert.match(await page.textContent('#inspector-body .notice'), /not counted as an event.*names armed conflict/s);
+    assert.ok(!(await page.evaluate(() => window.globeMap.scene.events.some(e => e.event_id === 'gdelt:x'))));
+  },
+
   async map_and_globe_draw_the_same_set_for_every_filter({ open }) {
     const page = await open(), box = [22, 2, 48, 28];
     const settings = [{}, { hidden: { CONFLICT: true } }, { filters: { minSeverity: 0.6 } }, { filters: { minSeverity: 0, confidence: 'HIGH' } }, { filters: { confidence: 'LOW', violence: 'REPORTED' } }, { hidden: { CONFLICT: false }, layers: { SATELLITE: false, VESSEL: false } }, { overlays: { events: false } }];

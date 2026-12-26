@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from backend.core.database import DatabaseManager, NotFoundError, db
 from backend.core.spatiotemporal import haversine_distance_km
+from backend.intel import leads as machine_leads
 from backend.intel import outages
 from backend.intel.geography import geography
 from backend.intel.model import POINT_PRECISIONS, Evidence, IntelEvent, parse_time, payload_hash, to_iso, utcnow
@@ -228,10 +229,12 @@ class IntelStore:
         providers: Optional[Sequence[str]] = None,
         event_id: Optional[str] = None,
         limit: int = 20000,
+        leads: bool = False,
     ) -> List[Dict[str, Any]]:
         """Events as they were known at `at`, newest first, with their evidence and confidence.
 
         With `at`, nothing published later is used: neither events, nor evidence, nor revisions.
+        `leads` adds the machine-read reports that nothing supports. One asked for by its id is always returned.
         """
         moment = at or utcnow()
         stamp, since = to_iso(moment), to_iso(moment - datetime.timedelta(hours=hours))
@@ -292,7 +295,19 @@ class IntelStore:
             result = [e for e in around if e["event_id"] == event_id] or result
         else:
             outages.judge(result, moment)
-        return result
+        if not any(e["provider"] == machine_leads.PROVIDER for e in result):
+            return result
+        if event_id:
+            # Another source may report the same event
+            first = result[0]
+            same = self.events(at=at, hours=hours, categories=[first["category"]], region=first["country"], leads=True) if first["country"] else []
+            return [e for e in same if e["event_id"] == event_id] or self._judged(result)
+        return [e for e in self._judged(result) if leads or not e.get("lead")]
+
+    @staticmethod
+    def _judged(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        machine_leads.judge(events)
+        return events
 
     def revisions(self, event_id: str) -> List[Dict[str, Any]]:
         with self.db.get_connection() as conn:

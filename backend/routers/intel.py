@@ -113,6 +113,12 @@ def get_events(view: Viewed, filters: Filtered, hours: Hours = 168, limit: int =
     return fast_json(view.data.events(view.at, hours, limit, **filters.values))
 
 
+@router.get("/leads")
+def get_leads(view: Viewed, filters: Filtered, hours: Hours = 168, limit: int = Query(500, ge=1, le=5000)):
+    """Machine-read reports that no headline and no other source supports. They count nowhere."""
+    return fast_json(view.data.leads(view.at, hours, limit, **filters.values))
+
+
 @router.get("/events/{event_id:path}")
 def get_event(event_id: str, view: Viewed):
     return fast_json(view.data.event(event_id, view.at))

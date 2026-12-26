@@ -84,6 +84,8 @@ function eventsPanel() {
   const order = byId('event-order').value, list = data.events.filter(eventVisible);
   list.sort(order === 'severity' ? (a, b) => b.severity - a.severity : order === 'confidence' ? (a, b) => b.confidence.score - a.confidence.score : (a, b) => b.event_time.localeCompare(a.event_time));
   byId('event-count').textContent = list.length === data.events.length ? plural(list.length, 'event') : `${list.length.toLocaleString('en-GB')} of ${plural(data.events.length, 'event')}`;
+  const held = data.leads?.total || 0;
+  put(byId('event-leads'), held > 0 && html`${plural(held, 'machine-read report')} left out, because no headline and no other source supports ${held === 1 ? 'it' : 'them'}. <button type="button" class="link" data-act="leads">Look at ${held === 1 ? 'it' : 'them'}</button>`);
   put(byId('event-list'), list.length ? html`${list.slice(0, shownRows.events).map(eventRow)}${list.length > shownRows.events && html`<li><button type="button" data-more="events">Show more</button></li>`}`
     : html`<li class="empty">${data.events.length ? html`No event passes the filters. <button type="button" class="link" data-reset>Reset filters</button>` : data.loading ? 'Loading…' : 'No events are stored for this period.'}</li>`);
 }

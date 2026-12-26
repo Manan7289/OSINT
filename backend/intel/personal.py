@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from backend.core.database import DatabaseManager, NotFoundError
 from backend.core.spatiotemporal import haversine_distance_km
+from backend.intel import leads
 from backend.intel.model import to_iso, utcnow
 from backend.intel.scoring import CONFIDENCE_LEVELS
 from backend.intel.store import IntelStore
@@ -81,8 +82,9 @@ def evaluate_watchlists(database: DatabaseManager, store: IntelStore, event_ids:
 
 def list_watchlists(database: DatabaseManager) -> List[Dict[str, Any]]:
     with database.get_connection() as conn:
-        rows = conn.execute("SELECT w.*, (SELECT COUNT(*) FROM intel_notifications n WHERE n.watchlist_id = w.watchlist_id AND n.read_at IS NULL) AS unread "
-                            "FROM intel_watchlists w ORDER BY w.created_at;").fetchall()
+        rows = conn.execute("SELECT w.*, (SELECT COUNT(*) FROM intel_notifications n WHERE n.watchlist_id = w.watchlist_id AND n.read_at IS NULL "
+                            "AND n.event_id NOT IN (SELECT value FROM json_each(?))) AS unread FROM intel_watchlists w ORDER BY w.created_at;",
+                            (json.dumps(leads.alerted(conn)),)).fetchall()
     return [{"watchlist_id": r["watchlist_id"], "name": r["name"], "enabled": bool(r["enabled"]), "created_at": r["created_at"],
              "unread": r["unread"], **json.loads(r["definition_json"])} for r in rows]
 
@@ -110,10 +112,13 @@ def notifications(database: DatabaseManager, unread_only: bool = False, limit: i
     with database.get_connection() as conn:
         rows = conn.execute(
             "SELECT n.*, w.name AS watchlist, e.payload_json FROM intel_notifications n JOIN intel_watchlists w ON w.watchlist_id = n.watchlist_id "
-            f"JOIN intel_events e ON e.event_id = n.event_id {'WHERE n.read_at IS NULL' if unread_only else ''} ORDER BY n.id DESC LIMIT ?;", (limit,)).fetchall()
+            "JOIN intel_events e ON e.event_id = n.event_id WHERE n.event_id NOT IN (SELECT value FROM json_each(?)) "
+            f"{'AND n.read_at IS NULL' if unread_only else ''} ORDER BY n.id DESC LIMIT ?;", (json.dumps(leads.alerted(conn)), limit)).fetchall()
     result = []
     for r in rows:
         event = json.loads(r["payload_json"])
+        if event["provider"] == leads.PROVIDER:
+            leads.tidy(event)
         result.append({"id": r["id"], "watchlist_id": r["watchlist_id"], "watchlist": r["watchlist"], "event_id": r["event_id"], "created_at": r["created_at"],
                        "read_at": r["read_at"], **{k: event[k] for k in ("title", "category", "severity", "event_time")}})
     return result

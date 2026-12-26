@@ -54,7 +54,7 @@ export async function openBriefing() {
       <h3>Most serious events</h3>${b.key_events.length ? html`<ul class="rows">${b.key_events.map(eventRow)}</ul>` : html`<p>None recorded in this period.</p>`}
       ${b.active_regions.length > 0 && html`<h3>Active areas</h3><ul class="rows">${b.active_regions.map(r => html`<li><button type="button" class="row" data-act="region" data-id="${r.id}"><span class="row-main"><span class="row-title">${r.name}</span><span class="quiet">${r.categories.map(c => labelOf(c.category)).join(', ')}</span></span><span class="chips">${r.categories.slice(0, 5).map(c => chip(c.category))}</span></button></li>`)}</ul>`}
       ${b.stories.length > 0 && html`<h3>News</h3><ul class="plain stories">${b.stories.map(storyRow)}</ul>`}
-      <h3>What this briefing cannot see</h3>${b.gaps.length ? html`<ul>${b.gaps.map(g => html`<li><strong>${g.category}</strong>: ${g.note}</li>`)}</ul>` : html`<p>Every category had a working source.</p>`}<p class="quiet">${b.method}</p>`);
+      <h3>What this briefing cannot see</h3>${b.gaps.length ? html`<ul>${b.gaps.map(g => html`<li><strong>${g.category}</strong>: ${g.note}</li>`)}</ul>` : html`<p>Every category had a working source.</p>`}<p class="quiet">${b.method}${b.leads > 0 && ` ${plural(b.leads, 'machine-read report')} left out, because no headline and no other source supports them.`}</p>`);
   } catch (error) { put(body, html`<p class="notice">${error.message}</p>`); }
 }
 async function openSweepBriefing() {
