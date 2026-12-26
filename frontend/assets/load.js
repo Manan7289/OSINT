@@ -13,7 +13,9 @@ export const loadConfig = async () => {
 };
 
 /** Reads areas, events and sea passages for the chosen period. A slow old answer is dropped, never shown. */
+let turn = 0;
 export async function refresh() {
+  const mine = ++turn, at = state.at;
   data.loading = true; announce('loading');
   try {
     const [areas, events, passages] = await Promise.all([
@@ -25,23 +27,23 @@ export async function refresh() {
     data.summary = { state: areas.state, newest: areas.newest_data, working: areas.sources_working, total: areas.sources_total, at: areas.at, unplaced: areas.unplaced };
     data.events = events.events; data.eventTotal = events.total;
     data.chokepoints = passages.chokepoints;
-    data.admin1 = new Map(); data.loadedAt = new Date().toISOString(); data.error = null;
+    data.admin1 = new Map(); waiting = new Set(); data.shownAt = at; data.loadedAt = new Date().toISOString(); data.error = null;
     announce('regions', 'events', 'coverage', 'chokepoints', 'summary');
     loadStateShading();
-  } catch (error) { data.error = error.message; announce('error'); } finally { data.loading = false; announce('loading'); }
+  } catch (error) { data.error = error.message; announce('error'); } finally { if (mine === turn) { data.loading = false; announce('loading'); } }
 }
 
 /** Shading of states is only read for countries that are in view and have reports. */
-const waiting = new Set();
+let waiting = new Set();
 export async function loadStateShading() {
-  if (state.mode !== '2D' || state.view.zoom < STATES_FROM - 0.2) return;
-  const shown = data.admin1, wanted = (window.globeMap?.wanted || []).filter(c => data.regions.has(c) && !shown.has(c) && !waiting.has(c));
+  if (state.view.zoom < STATES_FROM - 0.2) return;
+  const shown = data.admin1, busy = waiting, wanted = (window.globeMap?.wanted || []).filter(c => data.regions.has(c) && !shown.has(c) && !busy.has(c));
   await Promise.all(wanted.map(async country => {
-    waiting.add(country);
+    busy.add(country);
     try {
       const answer = await get(`states ${country}`, intel('/regions', { hours: state.hours, country }));
       if (answer && data.admin1 === shown) { shown.set(country, new Map(answer.regions.map(r => [r.id, r]))); announce('regions'); }
-    } catch { /* the country stays without state shading until the next refresh */ } finally { waiting.delete(country); }
+    } catch { /* the country stays without state shading until the next refresh */ } finally { busy.delete(country); }
   }));
 }
 

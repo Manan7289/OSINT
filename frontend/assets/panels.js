@@ -16,7 +16,7 @@ const newsFilter = { q: '', kind: 'NEWS' }, claimFilter = { q: '', verdict: '' }
 /* ---------------------------------------------------------------- layers and filters */
 
 const toggle = (path, label, extra = '') => html`<label class="check"><input type="checkbox" data-bind="${path}"><span>${label}</span>${extra}</label>`;
-const slider = (path, label, attrs) => html`<label class="slider"><span>${label}<output data-value="${path}"></output></span><input type="range" data-bind="${path}" ${Object.entries(attrs).map(([k, v]) => html`${k}="${v}" `)}></label>`;
+const slider = (path, label, attrs) => html`<label class="slider"><span>${label}<output data-value="${path}"></output></span><input type="range" aria-label="${label}" data-bind="${path}" ${Object.entries(attrs).map(([k, v]) => html`${k}="${v}" `)}></label>`;
 const select = (path, label, options) => html`<label class="select"><span>${label}</span><select data-bind="${path}">${options.map(([v, t]) => html`<option value="${v}">${t}</option>`)}</select></label>`;
 const FORMAT = {
   'filters.minSeverity': v => (+v ? `${(+v).toFixed(2)} or more` : 'Any'), 'filters.maxAltitudeFt': v => (+v >= 60000 ? 'Any' : `${(+v).toLocaleString('en-GB')} ft`), 'filters.minSpeedKts': v => (+v ? `${v} kn` : 'Any'),
@@ -26,11 +26,11 @@ function layersPanel() {
   put(byId('panel-layers-body'), html`
     <fieldset><legend>Categories</legend><ul class="layer-rows">${Object.entries(data.categories).filter(([, c]) => c.enabled !== false).map(([k, c]) => html`<li><label class="check" title="${c.description}"><input type="checkbox" data-category="${k}">${chip(k, false)}<span>${c.label}</span><span class="count" data-count="${k}"></span></label></li>`)}</ul>
       <button type="button" class="link" id="only-none">Show all or none</button></fieldset>
-    <fieldset><legend>Map layers</legend>${toggle('overlays.regions', 'Area shading')}${slider('opacity.regions', 'Strength', { min: 0.2, max: 1, step: 0.05 })}${toggle('overlays.events', 'Event markers')}${slider('opacity.events', 'Strength', { min: 0.2, max: 1, step: 0.05 })}
+    <fieldset><legend>Map layers</legend>${toggle('overlays.regions', 'Area shading')}${slider('opacity.regions', 'Shading strength', { min: 0.2, max: 1, step: 0.05 })}${toggle('overlays.events', 'Event markers')}${slider('opacity.events', 'Marker strength', { min: 0.2, max: 1, step: 0.05 })}
       ${toggle('overlays.heat', 'Event density')}${toggle('overlays.chokepoints', 'Sea passages')}${toggle('overlays.geofences', 'Watch zones')}${toggle('overlays.labels', 'Names')}
       ${data.districts?.length ? toggle('overlays.districts', 'District borders', html`<span class="count">${data.districts.join(', ')}</span>`) : ''}</fieldset>
     <fieldset><legend>Tracked assets</legend>${Object.entries(ASSET_NAMES).map(([k, name]) => toggle(`layers.${k}`, name, html`<span class="count" data-asset-count="${k}"></span>`))}${toggle('layers.GPS_JAMMING', 'GPS interference zones', html`<span class="count" data-asset-count="GPS_JAMMING"></span>`)}
-      ${slider('opacity.assets', 'Strength', { min: 0.2, max: 1, step: 0.05 })}${toggle('overlays.grouping', 'Group when far away')}<p class="quiet" id="asset-state"></p></fieldset>
+      ${slider('opacity.assets', 'Asset strength', { min: 0.2, max: 1, step: 0.05 })}${toggle('overlays.grouping', 'Group when far away')}<p class="quiet" id="asset-state"></p></fieldset>
     <fieldset><legend>Filters</legend>${slider('filters.minSeverity', 'Lowest severity', { min: 0, max: 0.9, step: 0.05 })}
       ${select('filters.confidence', 'Lowest confidence', [['LOW', 'Low'], ['MEDIUM', 'Medium'], ['HIGH', 'High']])}${select('filters.violence', 'Character', [['ANY', 'Any'], ['NONE_REPORTED', 'Peaceful only'], ['REPORTED', 'Violence reported'], ['UNKNOWN', 'Not stated']])}${toggle('filters.breaking', 'Breaking only')}
       ${select('filters.assets', 'Assets', [['ALL', 'All'], ['MILITARY', 'Military'], ['SANCTIONED', 'Matching a sanctions record'], ['AIR', 'Aircraft only'], ['SEA', 'Ships only']])}
@@ -197,13 +197,16 @@ function openSaved(item) {
 
 const PANELS = { layers: counts, events: eventsPanel, news: newsPanel, claims: claimsPanel, watch: loadWatch, sweeps: () => {}, sources: sourcesPanel, saved: savedPanel };
 export function openPanel(name, { toggleOpen = false } = {}) {
-  if (toggleOpen && state.panel === name && state.layout.leftOpen) { set({ layout: { leftOpen: false } }); return; }
+  // In small windows the panel lies over the map and starts closed
+  const isOpen = state.layout.leftOpen && (innerWidth > 1100 || byId('zone-2-hud').classList.contains('open'));
+  if (toggleOpen && state.panel === name && isOpen) { byId('zone-2-hud').classList.remove('open'); set({ layout: { leftOpen: innerWidth <= 1100 } }); showPanel(); return; }
   set({ panel: name, layout: { leftOpen: true } });
   byId('zone-2-hud').classList.add('open');
   if (innerWidth <= 760) byId('zone-4-hud').classList.remove('open');
+  showPanel();
 }
 function showPanel() {
-  document.querySelectorAll('[data-panel]').forEach(b => { const on = b.dataset.panel === state.panel && state.layout.leftOpen; b.classList.toggle('active', on); b.setAttribute('aria-pressed', on); });
+  document.querySelectorAll('[data-panel]').forEach(b => { const on = b.dataset.panel === state.panel && state.layout.leftOpen && (innerWidth > 1100 || byId('zone-2-hud').classList.contains('open')); b.classList.toggle('active', on); b.setAttribute('aria-pressed', on); });
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('hidden', p.id !== `panel-${state.panel}`));
   PANELS[state.panel]();
 }

@@ -30,7 +30,7 @@ export const state = { ...load(), ...SESSION };
 /** Loaded records. Replaced as a whole, then announced with `announce`. */
 export const data = {
   categories: {}, events: [], regions: new Map(), admin1: new Map(), coverage: {}, summary: {}, timeline: null,
-  chokepoints: [], geofences: [], sources: [], areas: [], loadedAt: null, serverDown: false,
+  chokepoints: [], geofences: [], sources: [], areas: [], loadedAt: null, shownAt: null, serverDown: false,
 };
 
 const listeners = new Set();
